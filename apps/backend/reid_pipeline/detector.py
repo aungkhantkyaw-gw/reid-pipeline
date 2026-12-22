@@ -55,7 +55,16 @@ class TorchDetector:
                 "input_height": self.height, "min_score": self.min_score,
             }
         except (ImportError, OSError, RuntimeError, AttributeError, KeyError, TypeError, ValueError) as exc:
-            raise CapabilityError("detector_unavailable", "The configured object detector could not be verified or loaded.") from exc
+            message = "The configured object detector could not be verified or loaded."
+            _, _, detail = str(exc).partition("Unknown builtin op:")
+            operator = detail.lstrip().partition("\n")[0].strip().removesuffix(".")
+            if isinstance(exc, RuntimeError) and operator:
+                message = (
+                    f"The detector requires TorchScript operator {operator}, "
+                    f"which is unavailable in PyTorch {torch.__version__}. "
+                    "Install PyTorch and TorchVision versions compatible with the detector artifact."
+                )
+            raise CapabilityError("detector_unavailable", message) from exc
 
     def detect(self, rgb) -> list[Detection]:
         _, height, width = rgb.shape

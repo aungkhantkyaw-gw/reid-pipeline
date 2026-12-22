@@ -6,15 +6,19 @@ DLP-01 provides a local recording import page and HTTP API. It demuxes submitted
 
 Use a CUDA-enabled NVIDIA system with compatible PyTorch/TorchVision and PyNvVideoCodec, PostgreSQL with pgvector, and Node.js. Provide the local TorchScript detector artifact and its class-label sidecar. The detector manifest contains `artifact`, `sha256`, `labels` and `labels_sha256`. Paths can be relative to the manifest. Optional `input_height` and `min_score` configure the model input geometry and score floor.
 
+The pinned source detector loads with PyTorch 2.14.0 and TorchVision 0.29.0. Its serialized graph requires a TorchScript operator that PyTorch 2.11 lacks. The setup below uses the official CUDA 12.6 builds on Windows. The source project uses the same versions from the `cu132` index with CUDA 13.2.
+
 In PowerShell, set the database URL to a dedicated database whose owner can initialize the schema and pgvector extension. The backend uses the fixed `reid_pipeline` schema.
 
 ```powershell
 python -m venv .venv
-.venv\Scripts\python.exe -m pip install -e ".[cuda,test]"
+$Python = (Resolve-Path '.\.venv\Scripts\python.exe').Path
+& $Python -m pip install torch==2.14.0+cu126 torchvision==0.29.0+cu126 --index-url https://download.pytorch.org/whl/cu126
+& $Python -m pip install -e ".[cuda,test]"
 $env:REID_DATABASE_URL = '<your local pgvector database URL>'
 $env:REID_MEDIA_ROOT = 'data'
 $env:REID_DETECTOR_MANIFEST = '<path to local detector manifest.json>'
-.venv\Scripts\python.exe -m reid_pipeline.api
+& $Python -m reid_pipeline.api
 ```
 
 Run the frontend in a second terminal.
