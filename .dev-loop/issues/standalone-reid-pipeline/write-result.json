@@ -1,0 +1,17 @@
+{
+  "verifiedAt": "2026-12-21T15:18:20.9345772Z",
+  "draftsRemain": 0,
+  "files": [
+    {
+      "sha256": "4da5e9721fc7b083097c31e33200a17bd0cae146252ec7a6ed10997b6ec6fcc1",
+      "path": "D:\\GalaxyWaveRemote\\reid-pipeline\\.dev-loop\\issues\\standalone-reid-pipeline\\specification.md"
+    },
+    {
+      "sha256": "19ce85172ae9fc5c1030e311ff4a4b09fc5646fa28d939f8cd59bee93e08fc39",
+      "path": "D:\\GalaxyWaveRemote\\reid-pipeline\\.dev-loop\\issues\\standalone-reid-pipeline\\data-model.md"
+    }
+  ],
+  "kind": "local-specification-write-result",
+  "schemaVersion": 1,
+  "status": "saved"
+}

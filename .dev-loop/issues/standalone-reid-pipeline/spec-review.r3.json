@@ -1,0 +1,15 @@
+{
+  "kind": "spec-review",
+  "schemaVersion": 1,
+  "round": 3,
+  "outcome": "satisfied",
+  "summary": "V1 is resolved. A14 gives Scene scores that change the result order and verifies that the unscored match stays second. No findings remain open.",
+  "coverage": {
+    "specifications": 22,
+    "acceptance": 21,
+    "specificationsWithoutAcceptance": [],
+    "acceptanceWithoutSpecification": [],
+    "sourceFactsWithoutStatement": []
+  },
+  "issues": []
+}

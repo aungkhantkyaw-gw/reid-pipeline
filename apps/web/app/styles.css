@@ -1,0 +1,44 @@
+:root {
+  color-scheme: light;
+  font-family: Arial, sans-serif;
+  background: #f4f6f9;
+  color: #142136;
+}
+
+body { margin: 0; }
+main { margin: auto; max-width: 1140px; padding: 52px 24px; }
+header { margin-bottom: 32px; }
+h1 { margin: 0 0 10px; font-size: clamp(30px, 5vw, 48px); letter-spacing: -.04em; }
+h2 { margin: 0 0 20px; font-size: 19px; }
+p { line-height: 1.5; }
+.muted { color: #536479; }
+.workspace { display: grid; grid-template-columns: minmax(290px, .85fr) minmax(340px, 1.15fr); gap: 20px; }
+.panel { background: white; border: 1px solid #dce3ec; border-radius: 14px; padding: 24px; }
+form { display: grid; gap: 18px; }
+label { display: grid; gap: 7px; color: #263b52; font-size: 14px; font-weight: 600; }
+input, select {
+  width: 100%; box-sizing: border-box; border: 1px solid #b9c9d9; border-radius: 7px;
+  padding: 10px 12px; color: inherit; background: #fff; font: inherit;
+}
+button {
+  border: 0; border-radius: 7px; padding: 11px 16px; color: #fff;
+  background: #194b78; font: inherit; font-weight: 600; cursor: pointer;
+}
+button:disabled { cursor: default; background: #63788d; }
+:focus-visible { outline: 3px solid #0b74cb; outline-offset: 3px; }
+.progress { border-top: 1px solid #dce3ec; margin-top: 22px; padding-top: 18px; }
+.job-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.job-heading h2 { margin: 0; overflow-wrap: anywhere; }
+.state { border-radius: 15px; background: #e8f2fc; color: #174978; padding: 5px 9px; font-size: 13px; }
+.state[data-state=incomplete], .error { background: #fff1ed; color: #8b2f20; }
+.error { padding: 8px 10px; border-radius: 7px; }
+.job-id { font-family: monospace; color: #536479; font-size: 13px; overflow-wrap: anywhere; }
+.counts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.counts div { padding: 9px; border-radius: 7px; background: #f4f6f9; overflow-wrap: anywhere; }
+.counts dt { color: #536479; font-size: 12px; }
+.counts dd { margin: 5px 0 0; font-size: 23px; font-weight: 600; }
+.receipt { margin: 0; }
+@media (max-width: 760px) {
+  main { padding: 30px 14px; }
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+}

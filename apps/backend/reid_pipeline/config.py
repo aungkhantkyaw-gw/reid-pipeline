@@ -1,0 +1,45 @@
+from dataclasses import dataclass
+import math
+import os
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class Settings:
+    dsn: str
+    media_root: Path
+    detector_manifest: Path | None = None
+    gpu: int = 0
+    max_upload_bytes: int = 10 * 1024**3
+    sample_fps: float = 2.0
+    window_sec: float = 5.0
+    stride_sec: float = 4.0
+    api_port: int = 8080
+    web_port: int = 3000
+
+    def __post_init__(self):
+        dimensions = (self.sample_fps, self.window_sec, self.stride_sec)
+        if any(not math.isfinite(value) or value <= 0 for value in dimensions):
+            raise ValueError("Sampling, window and stride must be finite and positive.")
+        if self.stride_sec > self.window_sec:
+            raise ValueError("Window stride cannot exceed window length.")
+        if self.max_upload_bytes < 1 or self.gpu < 0:
+            raise ValueError("Upload limit must be positive and the GPU index non-negative.")
+        if not all(1 <= port <= 65535 for port in (self.api_port, self.web_port)):
+            raise ValueError("Local service ports must be between 1 and 65535.")
+
+    @classmethod
+    def from_env(cls):
+        manifest = os.environ.get("REID_DETECTOR_MANIFEST")
+        return cls(
+            dsn=os.environ["REID_DATABASE_URL"],
+            media_root=Path(os.environ.get("REID_MEDIA_ROOT", "data")),
+            detector_manifest=Path(manifest) if manifest else None,
+            gpu=int(os.environ.get("REID_CUDA_DEVICE", "0")),
+            max_upload_bytes=int(os.environ.get("REID_MAX_UPLOAD_BYTES", str(10 * 1024**3))),
+            sample_fps=float(os.environ.get("REID_DETECTION_FPS", "2")),
+            window_sec=float(os.environ.get("REID_WINDOW_SECONDS", "5")),
+            stride_sec=float(os.environ.get("REID_WINDOW_STRIDE_SECONDS", "4")),
+            api_port=int(os.environ.get("REID_API_PORT", "8080")),
+            web_port=int(os.environ.get("REID_WEB_PORT", "3000")),
+        )

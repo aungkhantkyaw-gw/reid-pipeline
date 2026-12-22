@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 3,
+  "mode": "define",
+  "action": "create",
+  "issueType": "feature",
+  "agent": "codex",
+  "contextRoot": "D:\\GalaxyWaveRemote\\reid-pipeline",
+  "repositoryRoot": "D:\\GalaxyWaveRemote\\reid-pipeline",
+  "context": "Define a new standalone Object Detection, ReID embedding and ReID Search pipeline in reid-pipeline, based on the mapped semantic-va recording workflow at d7606aa. The source artifacts are .dev-loop/maps/map-20261221T145419-0ed724/plan-map.json and .dev-loop/plans/semantic-va-reid-source-20261221/context.md. Exclude ReID letterbox preprocessing and its migration or backfill. Prepare a local specification.",
+  "target": {
+    "provider": null,
+    "issue": null,
+    "context": {},
+    "selectedBy": "local-contract"
+  },
+  "scope": null,
+  "updateTarget": null,
+  "connection": null,
+  "next": "Follow spec/DEV_LOOP_SPEC.md and the shared guidelines. This helper has prepared evidence only.",
+  "skill": "craft-spec",
+  "workflowRoot": "C:\\Users\\DELL\\.dev-loop\\kit\\bundles\\0.16.0-95e9e33c19a719b5\\.agent-workflow",
+  "guidelines": {
+    "path": "C:\\Users\\DELL\\.dev-loop\\kit\\bundles\\0.16.0-95e9e33c19a719b5\\.agent-workflow\\shared\\GUIDELINES.md",
+    "sha256": "acb88ee42903af9f76baf0d0e255bde2af9bed3b10abb5df60d564e3835970b0"
+  }
+}

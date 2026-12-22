@@ -1,0 +1,111 @@
+{
+  "kind": "decision-tree",
+  "schemaVersion": 1,
+  "subject": "Standalone ReID pipeline",
+  "nodes": [
+    {
+      "id": "D1",
+      "kind": "behaviour",
+      "lens": "Outputs and screens",
+      "question": "Should v1 be an HTTP API with a small command-line client?",
+      "options": [
+        {
+          "id": "a",
+          "label": "HTTP API + CLI"
+        },
+        {
+          "id": "b",
+          "label": "HTTP API + browser UI"
+        },
+        {
+          "id": "c",
+          "label": "CLI only"
+        }
+      ],
+      "recommendation": "a",
+      "consequence": "Defines the operator interface for importing recordings, uploading a reference, searching and opening matches.",
+      "status": "settled",
+      "round": 1,
+      "settledBy": "developer",
+      "answer": {
+        "note": "HTTP API + browser UI",
+        "option": "b"
+      }
+    },
+    {
+      "id": "D2",
+      "kind": "behaviour",
+      "lens": "Search rules",
+      "question": "Should v1 rank by ReID similarity with recording and time filters?",
+      "options": [
+        {
+          "id": "a",
+          "label": "ReID similarity + source/time filters"
+        },
+        {
+          "id": "b",
+          "label": "Add Scene text and both ranking orders"
+        }
+      ],
+      "recommendation": "a",
+      "consequence": "Scene text would add the separate scene index and text encoder used by semantic-va.",
+      "status": "settled",
+      "round": 1,
+      "settledBy": "developer",
+      "answer": {
+        "note": "1 + 2",
+        "option": "b"
+      }
+    },
+    {
+      "id": "D3",
+      "kind": "behaviour",
+      "lens": "Operator access",
+      "question": "Should v1 be a single-operator local service?",
+      "options": [
+        {
+          "id": "a",
+          "label": "Local only, one operator"
+        },
+        {
+          "id": "b",
+          "label": "Shared deployment with authenticated access"
+        }
+      ],
+      "recommendation": "a",
+      "consequence": "Determines whether multi-user sign-in and footage access rules are part of the first release.",
+      "status": "settled",
+      "round": 1,
+      "settledBy": "developer",
+      "answer": {
+        "note": "Local only, operator တစ်ယောက် (အကြံပြု)",
+        "option": "a"
+      }
+    },
+    {
+      "id": "D4",
+      "kind": "behaviour",
+      "lens": "Supported hardware",
+      "question": "Can v1 require a supported CUDA GPU, as the source model deployment does?",
+      "options": [
+        {
+          "id": "a",
+          "label": "CUDA GPU required"
+        },
+        {
+          "id": "b",
+          "label": "CPU use must also be supported"
+        }
+      ],
+      "recommendation": "a",
+      "consequence": "CPU support would need a verified detector and ReID model runtime plus a separate acceptance path.",
+      "status": "settled",
+      "round": 1,
+      "settledBy": "developer",
+      "answer": {
+        "note": "CUDA GPU လိုအပ်မယ် (အကြံပြု)",
+        "option": "a"
+      }
+    }
+  ]
+}

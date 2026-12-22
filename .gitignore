@@ -1,0 +1,25 @@
+__pycache__/
+.pytest_cache/
+.venv/
+*.egg-info/
+node_modules/
+.next/
+.env
+.env.local
+data/
+
+# Investigation records and rendered reports, written by the MCP server.
+/reports/
+
+.tools/pgvector*/
+.dev-loop/sessions/
+.dev-loop/runs/
+.dev-loop/prs/
+/logs/
+.dev-loop/reviews/
+/.dev-loop/maps/
+/.dev-loop/plans/
+/output
+.dev-loop/reviews/
+.dev-loop/plans/**/*.chat/
+.dev-loop/maps/

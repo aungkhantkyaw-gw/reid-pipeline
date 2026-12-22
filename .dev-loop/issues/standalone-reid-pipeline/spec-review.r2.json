@@ -1,0 +1,29 @@
+{
+  "kind": "spec-review",
+  "schemaVersion": 1,
+  "round": 2,
+  "outcome": "issues-present",
+  "summary": "V2 and V3 are resolved. S18 now states the sourced ranking rule. A14 still needs an expected order that demonstrates an actual rerank.",
+  "coverage": {
+    "specifications": 22,
+    "acceptance": 21,
+    "specificationsWithoutAcceptance": [],
+    "acceptanceWithoutSpecification": [],
+    "sourceFactsWithoutStatement": []
+  },
+  "issues": [
+    {
+      "id": "V1",
+      "rule": "Use a concrete, observable acceptance example",
+      "targets": [
+        "A14"
+      ],
+      "problem": "A14 checks that B stays second. The original identity order already puts B second, so returning that order passes the stated check.",
+      "evidence": "S18 requires reranking the scored positions while preserving the position of an unscored match. semantic-va/src/core/search.py:2994 implements both behaviors.",
+      "fix": "Give the scored matches Scene scores that change their relative order and assert the resulting order, including B in second place.",
+      "needsDeveloper": false,
+      "question": null,
+      "recommended": null
+    }
+  ]
+}

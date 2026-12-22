@@ -1,0 +1,384 @@
+{
+  "version": 3,
+  "issueType": "feature",
+  "title": "Standalone video ReID pipeline",
+  "goal": [
+    {
+      "id": "G1",
+      "actor": "a local operator",
+      "want": "to index objects in recorded footage",
+      "reason": "I can track what was indexed and which detections are searchable"
+    },
+    {
+      "id": "G2",
+      "actor": "a local operator",
+      "want": "to find recorded sightings that resemble a selected object",
+      "reason": "I can inspect matching footage at its original recording position"
+    }
+  ],
+  "specifications": [
+    {
+      "id": "S1",
+      "statement": "Independent operation — The operator starts and uses the pipeline with its own recording library and index, with no running Semantic VA service or connection to its database.",
+      "group": "Local operation",
+      "goalIds": [
+        "G1",
+        "G2"
+      ]
+    },
+    {
+      "id": "S2",
+      "statement": "Local access — The operator uses the browser and HTTP API from the same machine. Connections from another host cannot access import, search, reference or media operations.",
+      "group": "Local operation",
+      "goalIds": [
+        "G1",
+        "G2"
+      ]
+    },
+    {
+      "id": "S3",
+      "statement": "CUDA readiness — If the required CUDA runtime or a configured model is unavailable, the pipeline identifies which capability is unavailable before accepting work that needs it.",
+      "group": "Local operation",
+      "goalIds": [
+        "G1",
+        "G2"
+      ]
+    },
+    {
+      "id": "S4",
+      "statement": "Recording submission — The operator submits a finite recording with a source identifier and can supply its actual recording start time.",
+      "group": "Recording ingestion",
+      "goalIds": [
+        "G1"
+      ]
+    },
+    {
+      "id": "S5",
+      "statement": "Import progress — The operator can inspect the import state, progress through detection and indexing, and counts of pending, searchable, failed and skipped identity outcomes.",
+      "group": "Recording ingestion",
+      "goalIds": [
+        "G1"
+      ]
+    },
+    {
+      "id": "S6",
+      "statement": "Sampled detections — The pipeline processes each accepted detection sample in a finite recording. If detection cannot finish, it identifies the import as incomplete.",
+      "group": "Recording ingestion",
+      "goalIds": [
+        "G1"
+      ]
+    },
+    {
+      "id": "S7",
+      "statement": "Confirmed track evidence — A confirmed track retains its largest valid crop from the source frame and the file offset of that crop, including when the track ends before the window closes.",
+      "group": "Recording ingestion",
+      "goalIds": [
+        "G1"
+      ]
+    },
+    {
+      "id": "S8",
+      "statement": "Recording time — The pipeline preserves the file offset for playback and presents the actual recording timestamp when it can establish that timestamp.",
+      "group": "Recording ingestion",
+      "goalIds": [
+        "G1",
+        "G2"
+      ]
+    },
+    {
+      "id": "S9",
+      "statement": "Current identity — The pipeline makes the current crop for a person, car, truck or bus searchable after its identity outcome succeeds. Each outcome stays associated with the crop used to compute it.",
+      "group": "Identity outcomes",
+      "goalIds": [
+        "G1",
+        "G2"
+      ]
+    },
+    {
+      "id": "S10",
+      "statement": "Import completion — The pipeline reports an import complete when recording and Scene indexing finish and every supported current crop has a successful identity outcome. Unresolved work stays visible.",
+      "group": "Identity outcomes",
+      "goalIds": [
+        "G1"
+      ]
+    },
+    {
+      "id": "S11",
+      "statement": "Stop and resume — The operator can stop an import and resume unfinished work from its last durable progress point. A resume or service restart preserves current completed outcomes and creates no duplicate results for the same indexed track.",
+      "group": "Identity outcomes",
+      "goalIds": [
+        "G1"
+      ]
+    },
+    {
+      "id": "S12",
+      "statement": "Retry failed crops — The operator can requeue failed outcomes for current crops. The pipeline leaves successful outcomes and outcomes for superseded crops unchanged.",
+      "group": "Identity outcomes",
+      "goalIds": [
+        "G1"
+      ]
+    },
+    {
+      "id": "S13",
+      "statement": "Reference upload — The operator submits a single JPEG or PNG reference photo. The pipeline displays eligible detected objects and their boxes, or reports the reason the reference cannot be used.",
+      "group": "Reference selection",
+      "goalIds": [
+        "G2"
+      ]
+    },
+    {
+      "id": "S14",
+      "statement": "Candidate selection — The operator searches with one selected object. The browser selects the sole eligible candidate automatically and requires a choice when more than one is available.",
+      "group": "Reference selection",
+      "goalIds": [
+        "G2"
+      ]
+    },
+    {
+      "id": "S15",
+      "statement": "Reference lifetime — The operator can reuse a valid reference for subsequent searches without re-uploading it. When the reference expires or is evicted, the pipeline asks for the photo again.",
+      "group": "Reference selection",
+      "goalIds": [
+        "G2"
+      ]
+    },
+    {
+      "id": "S16",
+      "statement": "ReID similarity — The operator can rank recorded objects by similarity to the selected reference. Only playable matches with a current successful identity outcome compatible with the reference are eligible.",
+      "group": "Search and playback",
+      "goalIds": [
+        "G2"
+      ]
+    },
+    {
+      "id": "S17",
+      "statement": "Search scope — The operator can limit results to selected sources and a recorded-time range. Each supplied bound includes its endpoint and compares absolute recording times. A supplied bound excludes hits whose recording time is unknown.",
+      "group": "Search and playback",
+      "goalIds": [
+        "G2"
+      ]
+    },
+    {
+      "id": "S18",
+      "statement": "ReID first — With a Scene description and ReID-first selected, the pipeline retrieves matches by identity similarity. It reranks the positions occupied by matches that have covering-clip Scene scores. A match without a Scene score retains its original position.",
+      "group": "Search and playback",
+      "goalIds": [
+        "G2"
+      ]
+    },
+    {
+      "id": "S19",
+      "statement": "Scene first — With a Scene description and Scene-first selected, the pipeline selects in-scope clips by the description. Each selected clip covers at least one current compatible object occurrence within the search scope. The pipeline ranks eligible objects within those clips by identity similarity.",
+      "group": "Search and playback",
+      "goalIds": [
+        "G2"
+      ]
+    },
+    {
+      "id": "S20",
+      "statement": "Ranking feedback — The pipeline identifies the ranking mode used. It uses identity similarity when the Scene description is blank and reports a Scene capability failure when a nonblank combined search cannot obtain Scene scoring.",
+      "group": "Search and playback",
+      "goalIds": [
+        "G2"
+      ]
+    },
+    {
+      "id": "S21",
+      "statement": "Playable matches — The pipeline skips matches with unavailable media and continues beyond the initial candidate selection to fill the requested count. Scene-first can widen its ranked clip selection. The search ends when it fills the count, exhausts eligible candidates or reaches the configured search limit.",
+      "group": "Search and playback",
+      "goalIds": [
+        "G2"
+      ]
+    },
+    {
+      "id": "S22",
+      "statement": "Match playback — When the operator selects a result, the pipeline displays the snapshot and plays the source recording at the same object occurrence. A result whose crop revision has been superseded reports that it is unavailable.",
+      "group": "Search and playback",
+      "goalIds": [
+        "G2"
+      ]
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "A1",
+      "statement": "Independent library — With Semantic VA stopped, import a local test recording and retrieve a matching object through the standalone browser and HTTP API.",
+      "specificationIds": [
+        "S1"
+      ]
+    },
+    {
+      "id": "A2",
+      "statement": "LAN refusal — A browser on a second machine cannot reach a reference preview from the running local installation. The operator on the installation machine can open it.",
+      "specificationIds": [
+        "S2"
+      ]
+    },
+    {
+      "id": "A3",
+      "statement": "Missing GPU — On a host with no available CUDA GPU, submitting a new recording reports that model processing is unavailable and creates no queued import.",
+      "specificationIds": [
+        "S3",
+        "S4"
+      ]
+    },
+    {
+      "id": "A4",
+      "statement": "Detector interruption — If the detector fails after the third accepted sample, progress reports an incomplete import. The affected window is not reported as having zero detected objects.",
+      "specificationIds": [
+        "S5",
+        "S6"
+      ]
+    },
+    {
+      "id": "A5",
+      "statement": "Retired track — A person is confirmed within a window and leaves before that window closes. The index still contains the track's selected crop and its file offset.",
+      "specificationIds": [
+        "S7"
+      ]
+    },
+    {
+      "id": "A6",
+      "statement": "Recorded clock — Import a file with a 14:00:00 recording start. An object captured 12 seconds into the file displays 14:00:12 and opens at the 12-second occurrence.",
+      "specificationIds": [
+        "S8",
+        "S22"
+      ]
+    },
+    {
+      "id": "A7",
+      "statement": "Superseded crop — If a track's crop changes from revision 1 at 12 seconds to revision 2 at 18 seconds during embedding, a late result for revision 1 does not become searchable for revision 2.",
+      "specificationIds": [
+        "S9"
+      ]
+    },
+    {
+      "id": "A8",
+      "statement": "Pending completion — A recording with four supported crops has three successful outcomes and one pending outcome. The operator sees three searchable crops and one pending crop, and the import remains incomplete.",
+      "specificationIds": [
+        "S5",
+        "S10"
+      ]
+    },
+    {
+      "id": "A9",
+      "statement": "Restart resume — Stop after two of five confirmed track crops have searchable outcomes and restart the service. Resume the import. The finished import has five distinct searchable tracks.",
+      "specificationIds": [
+        "S11"
+      ]
+    },
+    {
+      "id": "A10",
+      "statement": "Retry selection — Given a failed current crop and a different successful current crop, retry requeues the failure and preserves the successful result.",
+      "specificationIds": [
+        "S12"
+      ]
+    },
+    {
+      "id": "A11",
+      "statement": "Reference boxes — A photo yielding two supported candidates and one unsupported detection shows two selectable boxes. Search waits for a candidate choice.",
+      "specificationIds": [
+        "S13",
+        "S14"
+      ]
+    },
+    {
+      "id": "A12",
+      "statement": "Expired reference — Reusing a valid reference with a different source filter needs no upload. After expiry, using the same reference asks the operator to upload a photo again.",
+      "specificationIds": [
+        "S15"
+      ]
+    },
+    {
+      "id": "A13",
+      "statement": "Scoped similarity — For a person reference, an eligible person hit outside the selected source and a vehicle hit inside it are excluded. Within the selected source and time range, playable person hits are ordered by identity similarity in ReID-only mode.",
+      "specificationIds": [
+        "S16",
+        "S17"
+      ]
+    },
+    {
+      "id": "A14",
+      "statement": "ReID first coverage — Five matches start in identity order A, B, C, D and E. The available Scene scores rank C, D, E and A from highest to lowest. B has no Scene score. ReID-first returns C, B, A, D and E.",
+      "specificationIds": [
+        "S18"
+      ]
+    },
+    {
+      "id": "A15",
+      "statement": "Scene first coverage — Given a stronger identity match outside the selected Scene clips and a high-Scene-score clip containing only an incompatible object, Scene-first excludes both. Inside selected eligible clips, matches are ordered by identity similarity.",
+      "specificationIds": [
+        "S19"
+      ]
+    },
+    {
+      "id": "A16",
+      "statement": "Ranking fallback — For the same reference and filters, selecting Scene-first with a blank Scene description yields the same identity ordering as ReID-only.",
+      "specificationIds": [
+        "S20"
+      ]
+    },
+    {
+      "id": "A17",
+      "statement": "Unavailable Scene — With nonblank Scene text and Scene scoring unavailable, the request reports that Scene ranking is unavailable. A ReID-only request with the same reference remains available.",
+      "specificationIds": [
+        "S20"
+      ]
+    },
+    {
+      "id": "A18",
+      "statement": "Missing media — In ReID-only search for two results, the three closest compatible rows have missing files and the next two are playable. Both playable matches are returned.",
+      "specificationIds": [
+        "S21"
+      ]
+    },
+    {
+      "id": "A19",
+      "statement": "Exact revision — Selecting a match saved at 18 seconds shows its snapshot and an excerpt containing 18 seconds. If the result revision later changes, its old handle reports that the match is unavailable.",
+      "specificationIds": [
+        "S22"
+      ]
+    },
+    {
+      "id": "A20",
+      "statement": "Time range boundaries — Two eligible matches have recorded timestamps exactly at 14:00:00Z and 14:01:00Z. A third has unknown recording time. Searching from 15:00:00+01:00 through 15:01:00+01:00 includes both known-time matches and excludes the third. Clearing the time filters makes all three eligible.",
+      "specificationIds": [
+        "S17"
+      ]
+    },
+    {
+      "id": "A21",
+      "statement": "Widen Scene shortlist — Scene-first requests two matches. Its initial shortlisted clips yield only one playable match. A later ranked eligible clip within the search limit has another playable match. The result includes both.",
+      "specificationIds": [
+        "S19",
+        "S21"
+      ]
+    }
+  ],
+  "outOfScope": [
+    "Letterbox preprocessing and the legacy-person embedding migration or backfill that converts existing crops to letterbox vectors.",
+    "Importing the Semantic VA database, its embeddings or associated historical state. V1 indexes the recordings submitted to its own library.",
+    "Live camera and RTSP capture, general Appearance search, Scene-only search, alerts and rule evaluation.",
+    "Remote hosting, multi-user accounts, organizational permissions, and CPU-only inference for v1."
+  ],
+  "sources": [
+    {
+      "reference": "sources.md",
+      "facts": [
+        "Developer request, current state, design basis and pre-letterbox compatibility."
+      ]
+    },
+    {
+      "reference": "decision-tree.json",
+      "facts": [
+        "Confirmed HTTP API and browser UI, ReID-only plus both Scene ranking orders, local-only operation and CUDA."
+      ]
+    },
+    {
+      "reference": "../../maps/map-20261221T145419-0ed724/plan-map.json",
+      "facts": [
+        "Pinned source recording ingestion, ReID embedding, search and playback."
+      ]
+    }
+  ]
+}

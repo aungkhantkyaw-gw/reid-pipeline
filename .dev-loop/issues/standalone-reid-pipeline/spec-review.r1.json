@@ -1,0 +1,60 @@
+{
+  "kind": "spec-review",
+  "schemaVersion": 1,
+  "round": 1,
+  "outcome": "issues-present",
+  "summary": "Three search behaviors need clarification to preserve the mapped source behavior. The read-only filesystem tool failed with CreateProcessWithLogonW error 3. This verdict uses the relayed draft, source findings, and acceptance links.",
+  "coverage": {
+    "specifications": 22,
+    "acceptance": 19,
+    "specificationsWithoutAcceptance": [],
+    "acceptanceWithoutSpecification": [],
+    "sourceFactsWithoutStatement": []
+  },
+  "issues": [
+    {
+      "id": "V1",
+      "rule": "Preserve sourced, observable ranking behavior",
+      "targets": [
+        "S18",
+        "A14"
+      ],
+      "problem": "S18 uses available Scene scores, and A14 checks that an unscored hit remains eligible. Both allow that hit to move from its original identity rank.",
+      "evidence": "semantic-va/src/core/search.py:2994 retains unscored hits in their original identity positions and reranks only the scored positions.",
+      "fix": "Require unscored hits to retain their original positions during Scene reranking. Give A14 an example with scored hits and an unscored middle hit.",
+      "needsDeveloper": false,
+      "question": null,
+      "recommended": null
+    },
+    {
+      "id": "V2",
+      "rule": "Specify observable selection and fallback behavior",
+      "targets": [
+        "S19",
+        "S21",
+        "A15",
+        "A18"
+      ],
+      "problem": "S19 leaves eligible clip selection and widening unspecified. S21 can be satisfied with a fixed shortlist even when it yields too few playable hits and later eligible clips could fill the response.",
+      "evidence": "semantic-va/src/core/reid_search.py:470 and :487 apply compatible object eligibility at clip selection and widen the Scene shortlist when media checks leave too few playable hits, subject to the source limit.",
+      "fix": "Specify clip eligibility and widening through the Scene-ranked candidates until the requested count or the source limit is reached. Add a Scene-first example where unavailable media in the initial shortlist triggers widening and a later eligible clip supplies a playable hit.",
+      "needsDeveloper": false,
+      "question": null,
+      "recommended": null
+    },
+    {
+      "id": "V3",
+      "rule": "Define and exemplify time filter boundaries",
+      "targets": [
+        "S17",
+        "A13"
+      ],
+      "problem": "S17 leaves equality at the recorded-time boundaries unspecified. A13 exercises the selected time range without checking either boundary or the treatment of unknown recording times.",
+      "evidence": "semantic-va/src/core/search.py:3025 applies inclusive recorded-time comparisons after UTC conversion. Unknown times are excluded when a time bound is active.",
+      "fix": "State that each supplied time bound is inclusive and compares absolute recorded timestamps. Add an example with hits exactly on the bounds and an unknown-time hit that is excluded with a bound and eligible when the time filter is cleared.",
+      "needsDeveloper": false,
+      "question": null,
+      "recommended": null
+    }
+  ]
+}

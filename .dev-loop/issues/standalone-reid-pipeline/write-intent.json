@@ -1,0 +1,23 @@
+{
+  "files": [
+    {
+      "draft": "D:\\GalaxyWaveRemote\\reid-pipeline\\.dev-loop\\issues\\standalone-reid-pipeline\\specification.draft.md",
+      "plannedSha256": "4da5e9721fc7b083097c31e33200a17bd0cae146252ec7a6ed10997b6ec6fcc1",
+      "path": "D:\\GalaxyWaveRemote\\reid-pipeline\\.dev-loop\\issues\\standalone-reid-pipeline\\specification.md",
+      "approvedDraftSha256": "20c6839eb352233c83cda7dae9737e75615805f53b3927dfb9ef8cf8de550aa7"
+    },
+    {
+      "draft": "D:\\GalaxyWaveRemote\\reid-pipeline\\.dev-loop\\issues\\standalone-reid-pipeline\\data-model.draft.md",
+      "plannedSha256": "19ce85172ae9fc5c1030e311ff4a4b09fc5646fa28d939f8cd59bee93e08fc39",
+      "path": "D:\\GalaxyWaveRemote\\reid-pipeline\\.dev-loop\\issues\\standalone-reid-pipeline\\data-model.md",
+      "approvedDraftSha256": "c4d1fc7f575aa3417f7aa9a7a04f511db5c60ae0cbc75eef9d6887fb080366c5"
+    }
+  ],
+  "schemaVersion": 1,
+  "confirmation": "အတည်ပြုပါတယ်။ @reid-pipeline ထဲမှာ specification.md နဲ့ data-model.md အဖြစ် သိမ်းပါ။",
+  "kind": "local-specification-write",
+  "approvedBusinessArtifact": "D:\\GalaxyWaveRemote\\reid-pipeline\\.dev-loop\\issues\\standalone-reid-pipeline\\issue-specification.json",
+  "recordedAt": "2026-12-21T15:18:20.7129276Z",
+  "contentAdjustment": "Replace draft filenames in cross-links with final filenames.",
+  "approvedBusinessSha256": "68517c964839669c6b997630d2924eeeafb3008592342f66ba7c676a6f7fadc3"
+}

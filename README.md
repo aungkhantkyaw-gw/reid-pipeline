@@ -1,0 +1,40 @@
+# Standalone video ReID pipeline
+
+DLP-01 provides a local recording import page and HTTP API. It demuxes submitted recordings with PyAV/FFmpeg, decodes RGB frames with NVDEC, and writes detection windows, track crops and contiguous checkpoints to an owned PostgreSQL library. After detection indexing, the job shows **Recording indexed · awaiting embeddings** so the operator can distinguish the completed recording pass from the remaining identity and Scene work.
+
+## Run locally
+
+Use a CUDA-enabled NVIDIA system with compatible PyTorch/TorchVision and PyNvVideoCodec, PostgreSQL with pgvector, and Node.js. Provide the local TorchScript detector artifact and its class-label sidecar. The detector manifest contains `artifact`, `sha256`, `labels` and `labels_sha256`. Paths can be relative to the manifest. Optional `input_height` and `min_score` configure the model input geometry and score floor.
+
+In PowerShell, set the database URL to a dedicated database whose owner can initialize the schema and pgvector extension. The backend uses the fixed `reid_pipeline` schema.
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -e ".[cuda,test]"
+$env:REID_DATABASE_URL = '<your local pgvector database URL>'
+$env:REID_MEDIA_ROOT = 'data'
+$env:REID_DETECTOR_MANIFEST = '<path to local detector manifest.json>'
+.venv\Scripts\python.exe -m reid_pipeline.api
+```
+
+Run the frontend in a second terminal.
+
+```powershell
+cd apps/web
+npm ci
+npm run dev
+```
+
+Open [the local import page](http://127.0.0.1:3000). The HTTP API is on `127.0.0.1:8080` and exposes `GET /v1/capabilities`, `POST /v1/imports`, `GET /v1/imports` and `GET /v1/imports/{job_id}`. Submit multipart `file`, `source_key` and optional `recorded_start` with an explicit UTC offset. The browser accepts recording start in local time and sends the corresponding UTC instant. When changing ports, set `REID_API_PORT` in both terminals and `REID_WEB_PORT` in the backend terminal.
+
+## Verify DLP-01
+
+Set `REID_TEST_DATABASE_URL` to a dedicated local pgvector test database. The tests use isolated, temporary schemas and generate a finite B-frame fixture with PyAV. Run the frontend production build and set `REID_TEST_BROWSER` to a Chromium executable for the real browser progress check. GPU integration requires CUDA. The detector acceptance case additionally uses `REID_TEST_DETECTOR_MANIFEST` and `REID_TEST_DETECTOR_RECORDING` with a supported object in the first frame.
+
+```powershell
+npm --prefix apps/web test
+npm --prefix apps/web run build
+.venv\Scripts\python.exe -m pytest -q -rs
+```
+
+[Confirmed implementation plan](docs/dev-loop-plan.md)
