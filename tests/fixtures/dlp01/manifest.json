@@ -1,0 +1,6 @@
+{
+  "artifact": "detector.pt",
+  "sha256": "5ae2d4d8221cf264a43a6b02fc24581c8c8548fcf0e71f66cea947cb67d411a9",
+  "labels": "detector.pt.labels.json",
+  "labels_sha256": "1223f00c3adfcc0a562899b79a1e3fd03b150d9bf8d1c86a7a383158637a444e"
+}

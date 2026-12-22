@@ -37,4 +37,12 @@ npm --prefix apps/web run build
 .venv\Scripts\python.exe -m pytest -q -rs
 ```
 
+On a Windows CUDA workstation, run the two native DLP-01 acceptance cases from the repository root. The runner uses the checked-in sample recording and class labels. Provide the matching TorchScript detector from the project model store, or place it in `data/dlp01-verification/detector.pt` and omit `-DetectorArtifact`. The detector loader checks the artifact and label hashes against the checked-in manifest.
+
+```powershell
+.\scripts\verify-cuda.ps1 -Python $Python -DetectorArtifact '<path to detector.pt>'
+```
+
+Set `$Python` to the CUDA-enabled environment's `python.exe`, or omit `-Python` to use `.venv\Scripts\python.exe`. The runner requires both TC4 and TC10 to pass and writes JUnit XML under `data/dlp01-verification`. For a custom fixture, set `REID_TEST_DETECTOR_MANIFEST` and `REID_TEST_DETECTOR_RECORDING` and run `pytest tests/test_native_video.py` directly.
+
 [Confirmed implementation plan](docs/dev-loop-plan.md)
