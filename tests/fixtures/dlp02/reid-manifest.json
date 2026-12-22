@@ -1,0 +1,25 @@
+{
+  "format": "torchscript",
+  "person": {
+    "artifact": "person_market1501_sbs_r50_ibn.pt",
+    "artifact_sha256": "83461a139165611c555de99e7044bc968c65550db0924037c96ea722588b974d",
+    "checkpoint_sha256": "b02d7d195faa7ed6bec947291b6a11781fac5c77ff548800de62fee2cb5f98c1",
+    "preprocess_version": "fastreid-rgb-bicubic-384x128-0-255-v1",
+    "size_hw": [
+      384,
+      128
+    ],
+    "output_dimensions": 2048
+  },
+  "vehicle": {
+    "artifact": "vehicle_veri_sbs_r50_ibn.pt",
+    "artifact_sha256": "ed8b1f17d7d4bc7c5e40acbb15265b93eabdf3fcacd8d9ec2781bf4dfaf1b098",
+    "checkpoint_sha256": "57fb9c17d88911ea64390bf5427f43511435e7f88f6eed9dbc969d4b611e53cd",
+    "preprocess_version": "fastreid-rgb-bicubic-256x256-0-255-v1",
+    "size_hw": [
+      256,
+      256
+    ],
+    "output_dimensions": 2048
+  }
+}

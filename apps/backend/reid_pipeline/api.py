@@ -82,7 +82,7 @@ def create_app(ingestion: IngestionService) -> FastAPI:
     @app.get("/v1/capabilities")
     def read_capabilities():
         pending = {"available": False, "code": "capability_pending"}
-        return {"import": ingestion.worker.status, "reid": pending, "scene": pending, "media": pending}
+        return {"import": ingestion.worker.import_status(), "reid": ingestion.worker.reid_status(), "scene": pending, "media": pending}
 
     @app.post("/v1/imports", status_code=202)
     def register_import(

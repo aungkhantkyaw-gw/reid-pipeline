@@ -1,0 +1,236 @@
+import io
+import json
+import os
+from pathlib import Path
+from threading import Event
+from uuid import uuid4
+
+import numpy as np
+from PIL import Image
+import psycopg
+import pytest
+
+from reid_pipeline.database import Window, track_identity
+from reid_pipeline.identity_work import IdentityIndexer
+from reid_pipeline.ingest import RecordingWorker
+from reid_pipeline.media import MediaStore
+from reid_pipeline.reid import (
+    CLASS_FAMILIES, CONTRACTS, UNSUPPORTED, IdentityInput, IdentityResult, ModelIdentity, ReidEncoder,
+)
+from reid_pipeline.tracking import Crop, Track
+from reid_pipeline.video import CapabilityError, load_cuda
+
+
+PERSON = ModelIdentity("person", "manifest-person", "checkpoint-person", "preprocess-person")
+VEHICLE = ModelIdentity("vehicle", "manifest-vehicle", "checkpoint-vehicle", "preprocess-vehicle")
+MODELS = {"person": PERSON, "car": VEHICLE, "truck": VEHICLE, "bus": VEHICLE}
+VECTOR = [1.0] + [0.0] * 2047
+
+
+class StoredCropEncoder:
+    def __init__(self):
+        self.seen = {}
+
+    def model_for(self, label):
+        return MODELS.get(label, UNSUPPORTED)
+
+    def active_identities(self):
+        return {**{label: model.key for label, model in MODELS.items()}, "*": UNSUPPORTED.key}
+
+    def vectorize(self, inputs, stop):
+        results = []
+        for item in inputs:
+            self.seen[item.label] = np.asarray(item.rgb).copy()
+            results.append(IdentityResult(item.key, self.model_for(item.label), "succeeded", VECTOR))
+        return results
+
+
+def selected_crop(job, media, track_key, label, offset, size=(24, 16), color=(30, 100, 190)):
+    image = Image.new("RGB", size, color)
+    stream = io.BytesIO()
+    image.save(stream, "JPEG")
+    key = media.publish_crop(track_identity(job["id"], track_key), stream.getvalue())
+    crop = Crop(size[0] * size[1], offset, key=key)
+    return Track(track_key, label, (0.0, 0.0, 1.0, 1.0), 0.0, offset, best=crop)
+
+
+def indexed_job(database, connection, media, tracks, *, scene=False):
+    recording_id, job_id = uuid4(), uuid4()
+    database.register({
+        "id": recording_id, "source_key": "test", "storage_key": f"recordings/{recording_id}.video",
+        "content_identity": "recording", "recorded_start": None, "duration_sec": 30,
+    }, job_id, {})
+    job = database.claim(connection)
+    evidence = [selected_crop(job, media, *track) for track in tracks]
+    database.save_window(connection, job, Window(1, 0, 24, {}), evidence, {"sequence": 1, "offset": 24})
+    database.finish_index(connection, job)
+    if scene:
+        connection.execute("UPDATE import_job SET scene_indexed = true WHERE id = %s", (job_id,))
+    return job, evidence
+
+
+def stored_vector(result):
+    return json.loads(result["vector"])
+
+
+@pytest.mark.integration
+def test_TC12_reject_an_embedding_for_a_superseded_crop(database, tmp_path):
+    media = MediaStore(tmp_path)
+    worker = IdentityIndexer(database, media, StoredCropEncoder())
+    with database.connect() as connection:
+        job, _ = indexed_job(database, connection, media, [(1, "person", 12)])
+        assert worker.prepare(connection, job)
+        original = database.evidence.pending(connection, job["id"], 4)[0]
+        newer = selected_crop(job, media, 1, "person", 18, (48, 32))
+        with database.connect() as publisher, publisher.transaction():
+            database.evidence.publish(publisher, job, [newer])
+        result = IdentityResult((original["track_id"], original["revision"]), PERSON, "succeeded", VECTOR)
+        assert database.evidence.save_outcome(connection, job, result) is False
+        assert connection.execute("SELECT count(*) AS n FROM identity_outcome").fetchone()["n"] == 0
+        pending = database.evidence.pending(connection, job["id"], 4)
+        assert [(row["revision"], row["snapshot_key"]) for row in pending] == [(2, newer.best.key)]
+        assert database.progress(job["id"])[0]["counts"] == {"pending": 1, "searchable": 0, "failed": 0, "skipped": 0}
+
+
+@pytest.mark.integration
+def test_TC13_keep_an_import_incomplete_with_a_pending_crop(database, tmp_path):
+    media = MediaStore(tmp_path)
+    worker = IdentityIndexer(database, media, StoredCropEncoder())
+    with database.connect() as connection:
+        job, _ = indexed_job(database, connection, media, [(key, "person", key) for key in range(1, 5)], scene=True)
+        assert worker.prepare(connection, job)
+        for crop in database.evidence.pending(connection, job["id"], 3):
+            result = IdentityResult((crop["track_id"], crop["revision"]), PERSON, "succeeded", VECTOR)
+            assert database.evidence.save_outcome(connection, job, result)
+        database.finalize(connection, job)
+    receipt = database.progress(job["id"])[0]
+    assert receipt["state"] == "incomplete"
+    assert receipt["failure"]["code"] == "identity_pending"
+    assert receipt["counts"] == {"pending": 1, "searchable": 3, "failed": 0, "skipped": 0}
+
+
+@pytest.mark.integration
+def test_TC14_verify_the_direct_resize_person_and_vehicle_model_contracts(database, tmp_path):
+    try:
+        torch = load_cuda(0)
+    except CapabilityError as exc:
+        pytest.skip(str(exc))
+    manifest = os.environ.get("REID_TEST_MODEL_MANIFEST") or os.environ.get("REID_MODEL_MANIFEST")
+    if not manifest:
+        pytest.skip("Set REID_TEST_MODEL_MANIFEST to the pinned direct-resize fixture manifest and model directory.")
+    encoder = ReidEncoder(Path(manifest), 0)
+    encoder.initialize(torch)
+    pins = json.loads((Path(__file__).parent / "fixtures/dlp02/reid-manifest.json").read_text(encoding="utf-8"))
+    runtime_manifest = json.loads(Path(manifest).read_text(encoding="utf-8"))
+    for family in CONTRACTS:
+        for key in ("artifact_sha256", "checkpoint_sha256", "preprocess_version", "size_hw"):
+            assert runtime_manifest[family][key] == pins[family][key]
+
+    pixels_by_family = {"person": [], "vehicle": []}
+
+    def observe(family, module):
+        def forward(pixels):
+            assert pixels.is_cuda
+            pixels_by_family[family].append(pixels.detach().cpu().numpy())
+            return module(pixels)
+        return forward
+
+    for family, (model, module) in encoder.models.items():
+        encoder.models[family] = model, observe(family, module)
+
+    media = MediaStore(tmp_path)
+    worker = IdentityIndexer(database, media, encoder)
+    reference_inputs = []
+    with database.connect() as connection:
+        job, crops = indexed_job(database, connection, media, [
+            (1, "person", 12, (13, 61), (15, 174, 42)),
+            (2, "car", 18, (69, 15), (199, 36, 92)),
+        ])
+        assert worker.prepare(connection, job)
+        for track in crops:
+            with Image.open(media.resolve(track.best.key)) as image:
+                reference_inputs.append(IdentityInput(f"candidate-{track.key}", track.label, image.convert("RGB")))
+        assert worker.embed_batch(connection, job, Event())
+        rows = connection.execute(
+            """SELECT object_class, model_family, model_identity, checkpoint_identity, preprocess_version,
+                      vector::text AS vector FROM identity_outcome JOIN track ON track.id = track_id"""
+        ).fetchall()
+
+    query_vectors = encoder.vectorize(reference_inputs, Event())
+    assert len(rows) == len(query_vectors) == 2
+    for query, item, expected_size in zip(query_vectors, reference_inputs, [(384, 128), (256, 256)], strict=True):
+        family = CLASS_FAMILIES[item.label]
+        packed = pixels_by_family[family]
+        assert len(packed) == 2
+        assert packed[0].shape == (1, 3, *expected_size)
+        expected = np.asarray(item.rgb.resize(expected_size[::-1], Image.Resampling.BICUBIC)).transpose(2, 0, 1)
+        np.testing.assert_array_equal(packed[0][0], expected)
+        np.testing.assert_array_equal(packed[0], packed[1])
+        row = next(row for row in rows if row["object_class"] == item.label)
+        assert query.key == item.key
+        assert query.state == "succeeded"
+        assert (row["model_family"], row["model_identity"], row["checkpoint_identity"], row["preprocess_version"]) == (
+            family, query.model.key, pins[family]["checkpoint_sha256"], pins[family]["preprocess_version"],
+        )
+        assert len(query.vector) == 2048 and np.linalg.norm(query.vector) == pytest.approx(1, abs=1e-5)
+        assert np.linalg.norm(stored_vector(row)) == pytest.approx(1, abs=1e-3)
+        np.testing.assert_allclose(stored_vector(row), query.vector, atol=3e-4, rtol=5e-4)
+
+
+@pytest.mark.integration
+def test_TC15_keep_a_prior_crop_and_outcome_if_a_new_publication_fails(database, tmp_path):
+    media = MediaStore(tmp_path)
+    worker = IdentityIndexer(database, media, StoredCropEncoder())
+    with database.connect() as connection:
+        job, evidence = indexed_job(database, connection, media, [(1, "person", 12)])
+        assert worker.prepare(connection, job)
+        assert worker.embed_batch(connection, job, Event())
+        new = selected_crop(job, media, 1, "person", 18, (48, 32), (189, 52, 4))
+        assert new.best.key != evidence[0].best.key and media.resolve(new.best.key).exists()
+        with pytest.raises(psycopg.errors.CheckViolation), connection.transaction():
+            connection.execute("UPDATE import_job SET state = 'indexing' WHERE id = %s", (job["id"],))
+            database.save_window(connection, job, Window(2, 24, 24, {}), [new], {"sequence": 2, "offset": 27})
+        row = connection.execute(
+            """SELECT c.revision, c.snapshot_key, c.media_offset_sec, r.vector::text AS vector
+               FROM track t JOIN track_crop c ON t.id = c.track_id AND t.current_crop_revision = c.revision
+               JOIN identity_outcome r ON r.track_id = c.track_id AND r.crop_revision = c.revision"""
+        ).fetchone()
+        assert row["revision"] == 1 and row["media_offset_sec"] == 12
+        assert row["snapshot_key"] == evidence[0].best.key and media.resolve(row["snapshot_key"]).is_file()
+        assert stored_vector(row) == VECTOR
+        assert database.progress(job["id"])[0]["last_committed_offset"] == 24
+
+
+@pytest.mark.integration
+def test_TC16_finish_current_outcome_rows_and_skip_unsupported_crops(database, tmp_path):
+    media = MediaStore(tmp_path)
+    encoder = StoredCropEncoder()
+    worker = IdentityIndexer(database, media, encoder)
+    with database.connect() as connection:
+        job, crops = indexed_job(database, connection, media, [
+            (1, "person", 12, (14, 25), (14, 82, 134)),
+            (2, "truck", 18, (38, 12), (123, 49, 34)),
+            (3, "bicycle", 19),
+        ], scene=True)
+        runtime = RecordingWorker(database, None, lambda: None, worker)
+        runtime.process_identity_claim(connection, database.next_identity_job(connection))
+        for track in crops[:2]:
+            with Image.open(media.resolve(track.best.key)) as exact:
+                np.testing.assert_array_equal(encoder.seen[track.label], np.asarray(exact.convert("RGB")))
+        assert "bicycle" not in encoder.seen
+        rows = connection.execute(
+            """SELECT object_class, model_family, state, vector::text AS vector, failure_code
+               FROM identity_outcome JOIN track ON track.id = track_id ORDER BY track_key"""
+        ).fetchall()
+        assert [(row["object_class"], row["model_family"], row["state"]) for row in rows] == [
+            ("person", "person", "succeeded"),
+            ("truck", "vehicle", "succeeded"),
+            ("bicycle", "unsupported", "skipped"),
+        ]
+        assert stored_vector(rows[0]) == stored_vector(rows[1]) == VECTOR
+        assert rows[2]["vector"] is None and rows[2]["failure_code"] == "unsupported_class"
+
+    receipt = database.progress(job["id"])[0]
+    assert receipt["state"] == "complete"
+    assert receipt["failure"] is None
+    assert receipt["counts"] == {"pending": 0, "searchable": 2, "failed": 0, "skipped": 1}

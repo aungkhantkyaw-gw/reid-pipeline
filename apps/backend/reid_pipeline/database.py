@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.resources import files
+import json
 from uuid import UUID, uuid5
 
 import psycopg
@@ -8,7 +9,8 @@ from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from .tracking import REID_CLASSES, Track
+from .reid import CLASS_FAMILIES
+from .tracking import Track
 
 
 class ClaimLost(RuntimeError):
@@ -65,6 +67,57 @@ class EvidenceStore:
         )
 
     @staticmethod
+    def pending(connection, job_id, limit):
+        return connection.execute(
+            """SELECT t.id AS track_id, t.object_class, c.revision, c.snapshot_key
+               FROM track AS t JOIN import_job AS j ON j.id = t.tracking_run_id
+               JOIN track_crop AS c ON c.track_id = t.id AND c.revision = t.current_crop_revision
+               LEFT JOIN identity_outcome AS outcome
+                 ON outcome.track_id = c.track_id AND outcome.crop_revision = c.revision
+                 AND outcome.model_identity = coalesce(j.active_reid_models ->> t.object_class,
+                                                       j.active_reid_models ->> '*')
+               WHERE j.id = %s AND j.recording_indexed AND j.state = 'embedding'
+                 AND j.active_reid_models IS NOT NULL
+                 AND (outcome.state IS NULL OR outcome.state = 'pending')
+               ORDER BY t.track_key LIMIT %s""",
+            (job_id, limit),
+        ).fetchall()
+
+    @staticmethod
+    def save_outcome(connection, job, outcome):
+        track_id, revision = outcome.key
+        with connection.transaction():
+            active = connection.execute(
+                """SELECT active_reid_models FROM import_job
+                   WHERE id = %s AND claim_generation = %s AND state = 'embedding' AND recording_indexed
+                   FOR UPDATE""",
+                (job["id"], job["claim_generation"]),
+            ).fetchone()
+            if active is None or active["active_reid_models"] is None:
+                return False
+            track = connection.execute(
+                """SELECT object_class FROM track
+                   WHERE tracking_run_id = %s AND id = %s AND current_crop_revision = %s FOR UPDATE""",
+                (job["id"], track_id, revision),
+            ).fetchone()
+            models = active["active_reid_models"]
+            if track is None or models.get(track["object_class"], models.get("*")) != outcome.model.key:
+                return False
+            vector = json.dumps(outcome.vector, allow_nan=False) if outcome.vector is not None else None
+            saved = connection.execute(
+                """INSERT INTO identity_outcome
+                     (track_id, crop_revision, model_identity, model_family, checkpoint_identity,
+                      preprocess_version, state, vector, failure_code)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s::halfvec, %s)
+                   ON CONFLICT (track_id, crop_revision, model_identity) DO UPDATE
+                   SET state = EXCLUDED.state, vector = EXCLUDED.vector, failure_code = EXCLUDED.failure_code
+                   WHERE identity_outcome.state = 'pending'""",
+                (track_id, revision, outcome.model.key, outcome.model.family, outcome.model.checkpoint,
+                 outcome.model.preprocess, outcome.state, vector, outcome.failure),
+            )
+            return saved.rowcount == 1
+
+    @staticmethod
     def counts(connection, job_ids):
         return connection.execute(
             """SELECT t.tracking_run_id AS job_id,
@@ -77,10 +130,11 @@ class EvidenceStore:
                FROM track AS t JOIN import_job AS j ON j.id = t.tracking_run_id
                LEFT JOIN identity_outcome AS r
                  ON r.track_id = t.id AND r.crop_revision = t.current_crop_revision
-                 AND r.model_identity = j.active_reid_model_identity
+                 AND r.model_identity = coalesce(j.active_reid_models ->> t.object_class,
+                                                 j.active_reid_models ->> '*', j.active_reid_model_identity)
                WHERE t.current_crop_revision IS NOT NULL AND t.tracking_run_id = ANY(%s)
                GROUP BY t.tracking_run_id""",
-            (sorted(REID_CLASSES), sorted(REID_CLASSES), job_ids),
+            (sorted(CLASS_FAMILIES), sorted(CLASS_FAMILIES), job_ids),
         ).fetchall()
 
 
@@ -115,7 +169,7 @@ class Database:
                 raise RuntimeError("Another recording worker already owns this library.")
             yield connection
 
-    def register(self, recording, job_id, pipeline_identity):
+    def register(self, recording, job_id, pipeline_identity, models=None):
         with self.connect() as connection, connection.transaction():
             connection.execute(
                 """INSERT INTO recording (id, source_key, storage_key, content_identity, recorded_start, duration_sec)
@@ -123,8 +177,8 @@ class Database:
                 recording,
             )
             connection.execute(
-                "INSERT INTO import_job (id, recording_id, pipeline_identity) VALUES (%s, %s, %s)",
-                (job_id, recording["id"], Jsonb(pipeline_identity)),
+                "INSERT INTO import_job (id, recording_id, pipeline_identity, active_reid_models) VALUES (%s, %s, %s, %s)",
+                (job_id, recording["id"], Jsonb(pipeline_identity), Jsonb(models) if models is not None else None),
             )
 
     @staticmethod
@@ -187,12 +241,59 @@ class Database:
             )
 
     @staticmethod
-    def flag_incomplete(connection, job, code, reason):
+    def flag_incomplete(connection, job, code, reason, *, active_state="indexing"):
         connection.execute(
             """UPDATE import_job SET state = 'incomplete', failure_code = %s, failure_message = %s, updated_at = now()
-               WHERE id = %s AND claim_generation = %s AND state = 'indexing'""",
-            (code, reason, job["id"], job["claim_generation"]),
+               WHERE id = %s AND claim_generation = %s AND state = %s""",
+            (code, reason, job["id"], job["claim_generation"], active_state),
         )
+
+    @staticmethod
+    def next_identity_job(connection):
+        return connection.execute(
+            """SELECT id, claim_generation FROM import_job
+               WHERE state = 'embedding' AND recording_indexed
+               ORDER BY created_at, id LIMIT 1"""
+        ).fetchone()
+
+    @staticmethod
+    def activate_identity_models(connection, job, identities):
+        result = connection.execute(
+            """UPDATE import_job SET active_reid_models = %s
+               WHERE id = %s AND claim_generation = %s AND state = 'embedding' AND recording_indexed
+                 AND (active_reid_models IS NULL OR active_reid_models = %s)""",
+            (Jsonb(identities), job["id"], job["claim_generation"], Jsonb(identities)),
+        )
+        return result.rowcount == 1
+
+    def finalize(self, connection, job):
+        with connection.transaction():
+            receipt = connection.execute(
+                """SELECT recording_indexed, scene_indexed, active_reid_models FROM import_job
+                   WHERE id = %s AND claim_generation = %s AND state = 'embedding' FOR UPDATE""",
+                (job["id"], job["claim_generation"]),
+            ).fetchone()
+            if receipt is None:
+                return
+            counts = self.evidence.counts(connection, [job["id"]])
+            totals = counts[0] if counts else {"pending": 0, "failed": 0}
+            if not receipt["recording_indexed"]:
+                issue = ("recording_pending", "Recording indexing has not finished.")
+            elif not receipt["active_reid_models"]:
+                issue = ("reid_unavailable", "The job has no active identity models.")
+            elif totals["failed"]:
+                issue = ("identity_failed", "One or more current crops could not be embedded.")
+            elif totals["pending"]:
+                issue = ("identity_pending", "Current crops still need identity outcomes.")
+            elif not receipt["scene_indexed"]:
+                issue = ("scene_pending", "Scene indexing has not finished.")
+            else:
+                issue = None
+            connection.execute(
+                """UPDATE import_job SET state = %s, failure_code = %s, failure_message = %s, updated_at = now()
+                   WHERE id = %s""",
+                ("incomplete" if issue else "complete", *(issue or (None, None)), job["id"]),
+            )
 
     def progress(self, job_id: UUID | None, limit=100):
         with self.connect() as connection, connection.transaction():

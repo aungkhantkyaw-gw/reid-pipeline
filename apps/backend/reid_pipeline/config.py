@@ -16,6 +16,7 @@ class Settings:
     stride_sec: float = 4.0
     api_port: int = 8080
     web_port: int = 3000
+    reid_manifest: Path | None = None
 
     def __post_init__(self):
         dimensions = (self.sample_fps, self.window_sec, self.stride_sec)
@@ -31,10 +32,12 @@ class Settings:
     @classmethod
     def from_env(cls):
         manifest = os.environ.get("REID_DETECTOR_MANIFEST")
+        reid_manifest = os.environ.get("REID_MODEL_MANIFEST")
         return cls(
             dsn=os.environ["REID_DATABASE_URL"],
             media_root=Path(os.environ.get("REID_MEDIA_ROOT", "data")),
             detector_manifest=Path(manifest) if manifest else None,
+            reid_manifest=Path(reid_manifest) if reid_manifest else None,
             gpu=int(os.environ.get("REID_CUDA_DEVICE", "0")),
             max_upload_bytes=int(os.environ.get("REID_MAX_UPLOAD_BYTES", str(10 * 1024**3))),
             sample_fps=float(os.environ.get("REID_DETECTION_FPS", "2")),

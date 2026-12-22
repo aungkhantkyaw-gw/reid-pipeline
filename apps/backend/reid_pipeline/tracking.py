@@ -8,9 +8,6 @@ from .detector import Detection
 from .video import Frame
 
 
-REID_CLASSES = frozenset(("person", "car", "truck", "bus"))
-
-
 @dataclass
 class Crop:
     area_pixels: int

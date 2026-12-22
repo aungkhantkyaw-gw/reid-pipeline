@@ -11,7 +11,9 @@ from .checkpoint import Checkpoint, occurrence_time, resume_frames
 from .config import Settings
 from .database import ClaimLost, Database, Window, track_identity
 from .detector import TorchDetector, sha256_file
+from .identity_work import IdentityIndexer
 from .media import InvalidMedia, MediaStore
+from .reid import ReidEncoder
 from .video import CapabilityError, Nvdec, VideoError, load_cuda, probe_video
 
 
@@ -112,10 +114,11 @@ class Indexer:
 
 
 class RecordingWorker:
-    def __init__(self, database: Database, indexer: Indexer, configure):
+    def __init__(self, database: Database, indexer: Indexer, configure, identity=None):
         self.database = database
         self.indexer = indexer
         self.configure = configure
+        self.identity = identity
         self.stop = Event()
         self.wake = Event()
         self.started = Event()
@@ -139,6 +142,11 @@ class RecordingWorker:
                 self.started.set()
                 while not self.stop.is_set():
                     self.wake.clear()
+                    if self.identity and self.reid_status()["available"]:
+                        indexed = self.database.next_identity_job(connection)
+                        if indexed is not None:
+                            self.process_identity_claim(connection, indexed)
+                            continue
                     job = self.database.claim(connection)
                     if job is None:
                         self.wake.wait(1)
@@ -173,8 +181,35 @@ class RecordingWorker:
                 "Detection or local storage failed before the next window could be saved.",
             )
 
+    def process_identity_claim(self, connection, job):
+        try:
+            if not self.identity.prepare(connection, job):
+                self.database.flag_incomplete(
+                    connection, job, "reid_model_changed", "The indexed recording belongs to a different ReID configuration.",
+                    active_state="embedding",
+                )
+                return
+            while not self.stop.is_set() and self.identity.embed_batch(connection, job, self.stop):
+                pass
+            if not self.stop.is_set():
+                self.database.finalize(connection, job)
+        except (OSError, RuntimeError, psycopg.Error):
+            log.exception("Identity indexing failed for job %s", job["id"])
+            self.database.flag_incomplete(
+                connection, job, "identity_index_failed", "The current identity outcomes could not be saved.",
+                active_state="embedding",
+            )
+
+    def reid_status(self):
+        return self.identity.encoder.status if self.identity else {"available": False, "code": "capability_pending"}
+
+    def import_status(self):
+        if self.status["available"] and self.identity and not self.reid_status()["available"]:
+            return self.reid_status()
+        return self.status
+
     def require_ready(self):
-        status = self.status
+        status = self.import_status()
         if not status["available"] or self.stop.is_set():
             raise CapabilityError(
                 status.get("code", "worker_stopped"), status.get("message", "Recording worker is stopped."),
@@ -205,7 +240,9 @@ class IngestionService:
                 "content_identity": staged.content_identity, "recorded_start": recorded_start,
                 "duration_sec": info.duration_sec,
             }
-            self.database.register(recording, job_id, self.worker.indexer.identity())
+            identity = self.worker.identity
+            models = identity.encoder.active_identities() if identity else None
+            self.database.register(recording, job_id, self.worker.indexer.identity(), models)
         self.worker.wake.set()
         return {"recording_id": recording_id, "job_id": job_id, "state": "queued"}
 
@@ -216,9 +253,20 @@ def build_service(settings: Settings) -> IngestionService:
     detector = TorchDetector(settings.detector_manifest, settings.gpu)
     indexer = Indexer(settings, database, media, decoder, detector)
 
+    reid = ReidEncoder(settings.reid_manifest, settings.gpu)
+    identity = IdentityIndexer(database, media, reid)
+
     def configure():
-        torch = load_cuda(settings.gpu)
+        try:
+            torch = load_cuda(settings.gpu)
+        except CapabilityError as exc:
+            reid.status = {"available": False, "code": exc.code, "message": str(exc)}
+            raise
+        try:
+            reid.initialize(torch)
+        except CapabilityError:
+            log.warning("Local ReID models could not be initialized", exc_info=True)
         decoder.initialize(torch)
         detector.initialize(torch)
 
-    return IngestionService(settings, database, media, RecordingWorker(database, indexer, configure))
+    return IngestionService(settings, database, media, RecordingWorker(database, indexer, configure, identity))

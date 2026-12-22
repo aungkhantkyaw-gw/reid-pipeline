@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS import_job (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+ALTER TABLE import_job
+    ADD COLUMN IF NOT EXISTS active_reid_models jsonb,
+    ADD COLUMN IF NOT EXISTS scene_indexed boolean NOT NULL DEFAULT false;
+
 CREATE INDEX IF NOT EXISTS import_job_queue ON import_job (created_at, id) WHERE state = 'queued';
 
 CREATE TABLE IF NOT EXISTS recording_checkpoint (
