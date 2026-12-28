@@ -26,7 +26,14 @@ Check services with `docker compose -f compose.local.yaml ps`. Stop them with `d
 
 Use host PostgreSQL on `127.0.0.1:5432` with the `vector` extension in `public` and support for `halfvec(2048)`. The Windows launcher uses only `reid_pipeline`. Starting the application requires no test database or Docker services.
 
-After the Python setup below, place the detector manifest at `data\detector-manifest.json` and the FastReID manifest at `data\dlp02-models\reid-manifest.json` beside its models. The role `semantic_va` needs `CREATE` on the database because startup runs `CREATE SCHEMA IF NOT EXISTS` even when the schema already exists. If needed, run `GRANT CREATE ON DATABASE reid_pipeline TO semantic_va;` once as the database owner.
+After the Python setup below, place the detector manifest at `data\detector-manifest.json` and the FastReID manifest at `data\dlp02-models\reid-manifest.json` beside its models. With pgvector installed, the role `semantic_va` can initialize its own existing schema and tables without database-level `CREATE`. For a fresh database, the administrator can run the following once in `reid_pipeline`.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;
+CREATE SCHEMA IF NOT EXISTS reid_pipeline AUTHORIZATION semantic_va;
+```
+
+For an existing installation, restart the backend after updating it. The import form enables **Start import** when `/v1/capabilities` returns `import.available: true`.
 
 From PowerShell in the project root, run the backend with one command. Replace `PASSWORD` with the URL-encoded PostgreSQL password. A password in a command can appear in shell history and process listings.
 

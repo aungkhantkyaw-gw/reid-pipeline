@@ -159,7 +159,17 @@ class Database:
     def initialize(self):
         with self.connect() as connection, connection.transaction():
             connection.execute("SELECT pg_advisory_xact_lock(2711906, hashtext(%s))", (self.schema,))
-            connection.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(self.schema)))
+            # PostgreSQL checks database CREATE even for CREATE SCHEMA IF NOT EXISTS.
+            # A pre-provisioned schema owner only needs privileges inside that schema.
+            schema = connection.execute(
+                "SELECT current_schema() AS active FROM pg_catalog.pg_namespace WHERE nspname = %s",
+                (self.schema,),
+            ).fetchone()
+            if schema is None:
+                connection.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(self.schema)))
+            elif schema["active"] != self.schema:
+                # Never run unqualified table DDL in public if the target lacks USAGE.
+                raise psycopg.errors.InsufficientPrivilege("The configured ReID schema is not accessible.")
             connection.execute(files("reid_pipeline").joinpath("schema.sql").read_text(encoding="utf-8"))
 
     @contextmanager
