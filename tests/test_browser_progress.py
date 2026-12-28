@@ -15,7 +15,7 @@ import uvicorn
 from psycopg.types.json import Jsonb
 
 from reid_pipeline.api import create_app
-from test_search import photo, search_service
+from test_search import SceneFixture, photo, search_service
 
 
 def completed_fixture(database):
@@ -86,7 +86,11 @@ def test_TC9_browser_and_http_read_the_same_durable_receipt(database, tmp_path, 
         api_port, web_port = backend_socket.getsockname()[1], web_socket.getsockname()[1]
         web_socket.close()
         ingestion = search_service(database, tmp_path)
-        ingestion.settings = replace(ingestion.settings, api_port=api_port, web_port=web_port)
+        ingestion.settings = replace(ingestion.settings, api_port=api_port, web_port=web_port,
+                                     window_sec=5, stride_sec=4)
+        ingestion.worker.indexer.settings = ingestion.settings
+        ingestion.worker.indexer.scene = SceneFixture()
+        ingestion.worker.indexer.decoder.count = 11
         reference = tmp_path / "query.png"
         reference.write_bytes(photo())
         backend = uvicorn.Server(uvicorn.Config(

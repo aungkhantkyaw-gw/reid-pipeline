@@ -1,52 +1,106 @@
-"""Serve only the recording and snapshot belonging to the selected crop."""
+"""Short, browser-playable previews of recorded video (including AVI sources)."""
 from fractions import Fraction
-from hashlib import sha256
-from io import BytesIO
-
-import av
+import hashlib
+import pathlib
+import threading
+import uuid
 
 from .detector import sha256_file
-from .search import SearchError
+from .references import SearchError
 from .video import FILE_OPTIONS
 
 
-def excerpt(path, offset):
-    start = max(0, offset - 5)
-    time_base = Fraction(1, 90000)
-    output = BytesIO()
-    with av.open(str(path), options=FILE_OPTIONS) as source:
-        stream = source.streams.video[0]
-        origin = stream.start_time or 0
-        if start:
-            source.seek(origin + int(start / stream.time_base), stream=stream, backward=True)
-        with av.open(output, mode="w", format="mp4") as destination:
-            video = destination.add_stream("libx264", rate=stream.average_rate or 30,
-                                           options={"preset": "veryfast", "crf": "22"})
-            video.width = stream.width + stream.width % 2
-            video.height = stream.height + stream.height % 2
-            video.pix_fmt = "yuv420p"
-            video.codec_context.time_base = time_base
-            previous = -1
-            for frame in source.decode(stream):
-                if frame.pts is None:
-                    continue
-                position = float((frame.pts - origin) * stream.time_base)
-                if position < start:
-                    continue
-                if position > offset + 5:
-                    break
-                pts = round((position - start) / time_base)
-                if pts <= previous:
-                    continue
-                previous = pts
-                frame = frame.reformat(width=video.width, height=video.height, format="yuv420p")
-                frame.time_base, frame.pts = time_base, pts
-                frame.pict_type = av.video.frame.PictureType.NONE
-                destination.mux(video.encode(frame))
-            if previous < round((offset - start) / time_base):
-                raise ValueError("Missing occurrence")
-            destination.mux(video.encode())
-    return output.getvalue()
+class NoRecording(SearchError):
+    def __init__(self, message):
+        super().__init__(410, "media_unavailable", message)
+
+
+class PlaybackService:
+    def __init__(self, directory):
+        self.directory = pathlib.Path(directory)
+        self.slots = threading.BoundedSemaphore(2)
+
+    def get(self, source: pathlib.Path, start: float, duration: float) -> pathlib.Path:
+        if not source.is_file():
+            raise NoRecording("The recorded video is unavailable on this server.")
+        stat = source.stat()
+        key = hashlib.sha256(f"v2|{source}|{stat.st_mtime_ns}|{stat.st_size}|{start:.3f}|{duration:.3f}".encode()).hexdigest()
+        self.directory.mkdir(parents=True, exist_ok=True)
+        result = self.directory / f"{key}.mp4"
+        if result.is_file():
+            return result
+        if not self.slots.acquire(timeout=20):
+            raise SearchError(429, "playback_busy", "Video previews are busy. Please try again shortly.")
+        temporary = self.directory / f"{key}-{uuid.uuid4().hex}.mp4"
+        try:
+            if result.is_file():
+                return result
+            import av
+            with av.open(str(source), options=FILE_OPTIONS) as recording:
+                stream = recording.streams.video[0]
+                stream.thread_count = 2
+                origin = float((stream.start_time or 0) * stream.time_base)
+                recording.seek(int((origin + start) / stream.time_base), stream=stream, backward=True)
+                frames = 0
+                last_pts = -1
+                with av.open(str(temporary), mode="w", options={"movflags": "+faststart"}) as output:
+                    encoder = output.add_stream("libx264", rate=stream.average_rate or 25)
+                    scale = min(1, 960 / max(stream.width, stream.height))
+                    encoder.width = max(2, int(stream.width * scale) // 2 * 2)
+                    encoder.height = max(2, int(stream.height * scale) // 2 * 2)
+                    encoder.pix_fmt = "yuv420p"
+                    encoder.codec_context.time_base = Fraction(1, 90000)
+                    encoder.thread_count = 2
+                    encoder.options = {"preset": "veryfast", "crf": "23", "bf": "0"}
+                    for frame in recording.decode(stream):
+                        if frame.pts is None:
+                            continue
+                        at = float(frame.pts * frame.time_base) - origin
+                        if at < start:
+                            continue
+                        if at >= start + duration:
+                            break
+                        pts = round((at - start) * 90000) if frames else 0
+                        if pts <= last_pts:
+                            continue
+                        frame = frame.reformat(width=encoder.width, height=encoder.height, format="yuv420p")
+                        # Let x264 choose its own GOP; source AVI picture types
+                        # can otherwise produce out-of-order output DTS.
+                        frame.pict_type = av.video.frame.PictureType.NONE
+                        # A sparse source may have no frame exactly at start.
+                        # Anchor the first available image at zero so the MP4
+                        # duration and browser's seek slider share one clock.
+                        frame.pts = pts
+                        last_pts = pts
+                        frame.time_base = Fraction(1, 90000)
+                        for packet in encoder.encode(frame):
+                            output.mux(packet)
+                        frames += 1
+                    for packet in encoder.encode():
+                        output.mux(packet)
+                if not frames:
+                    raise NoRecording("This moment is outside the available recording.")
+            temporary.replace(result)
+            # Derived previews are disposable; keep at most 512 MiB on disk.
+            files = sorted((p for p in self.directory.glob("*.mp4")
+                            if len(p.stem) == 64 and all(c in "0123456789abcdef" for c in p.stem)),
+                           key=lambda p: p.stat().st_mtime, reverse=True)
+            total = 0
+            for path in files:
+                total += path.stat().st_size
+                if total > 512 * 2**20 and path != result and "-" not in path.stem:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass  # Another response may still be serving it on Windows.
+            return result
+        except SearchError:
+            raise
+        except Exception as exc:
+            raise NoRecording("Could not prepare this video preview.") from exc
+        finally:
+            temporary.unlink(missing_ok=True)
+            self.slots.release()
 
 
 def match_content(search, key, *, video):
@@ -55,12 +109,15 @@ def match_content(search, key, *, video):
         snapshot = search.media.resolve(current["snapshot_key"])
         recording = search.media.resolve(current["storage_key"])
         data = snapshot.read_bytes()
-        if not recording.is_file() or sha256(data).hexdigest() != snapshot.stem:
+        digest = current["snapshot_sha256"] or snapshot.stem
+        if not recording.is_file() or hashlib.sha256(data).hexdigest() != digest:
             raise ValueError("Missing or changed match media")
         if not video:
             return data
         if sha256_file(recording) != current["content_identity"]:
             raise ValueError("Changed recording")
-        return excerpt(recording, current["media_offset_sec"])
-    except (OSError, ValueError, IndexError, av.FFmpegError) as exc:
-        raise SearchError(410, "media_unavailable", "The matched media is unavailable. Search again.") from exc
+        offset = current["media_offset_sec"]
+        start = max(0, offset - 5)
+        return search.playback.get(recording, start, offset + 5 - start)
+    except (OSError, ValueError) as exc:
+        raise NoRecording("The matched media is unavailable. Search again.") from exc

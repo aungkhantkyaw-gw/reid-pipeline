@@ -10,10 +10,11 @@ import psycopg
 
 from .checkpoint import Checkpoint, occurrence_time, resume_frames
 from .config import Settings
-from .database import ClaimLost, Database, Window, track_identity
+from .database import ClaimLost, Database, Window
 from .detector import TorchDetector, sha256_file
 from .identity_work import IdentityIndexer
-from .media import InvalidMedia, MediaStore
+from .scene import SceneWindow, load_scene
+from .media import crop_key, InvalidMedia, MediaStore
 from .reid import ReidEncoder
 from .tracking import evidence, load_zones
 from .video import CapabilityError, Nvdec, VideoError, load_cuda, probe_video
@@ -33,10 +34,12 @@ class Indexer:
         self.media = media
         self.decoder = decoder
         self.detector = detector
+        self.scene = None
         self.zones = load_zones(settings.zones_path)
 
     def identity(self):
         return {
+            **({"scene_model": self.scene.key} if self.scene else {}),
             "decoder": "frame-pts-v1",
             "zones": {source: [[z.name, [list(point) for point in z.polygon]] for z in zones]
                       for source, zones in self.zones.items()},
@@ -58,7 +61,8 @@ class Indexer:
         last_committed_sample = checkpoint.sample_ordinal
         fps = self.settings.sample_fps
         zones = self.zones.get(job["source_key"], ())
-        with closing(resume_frames(self.decoder, path, checkpoint)) as frames:
+        scene = SceneWindow(self.scene, self.settings.window_sec) if self.scene else None
+        with closing(resume_frames(self.decoder, path, checkpoint, scene)) as frames:
             for frame in frames:
                 self._check_stop(stop)
                 if service_query:
@@ -69,8 +73,10 @@ class Indexer:
                     tracked = checkpoint.tracker.update_frame(observations, frame, zones)
                     dirty.update((d.track_id, d.track) for d in tracked if d.confirmed)
                     checkpoint.accept_sample(frame, tracked)
+                if scene:
+                    scene.push(frame)
                 if checkpoint.push_frame(frame, self.settings.window_sec, self.settings.stride_sec):
-                    self.commit_window(connection, job, checkpoint, dirty, frame.offset_sec, stop)
+                    self.commit_window(connection, job, checkpoint, dirty, frame.offset_sec, stop, scene)
                     last_committed_sample = checkpoint.sample_ordinal
         self._check_stop(stop)
         if not checkpoint.sample_ordinal:
@@ -78,26 +84,29 @@ class Indexer:
         if checkpoint.sample_ordinal > last_committed_sample:
             # Preserve short recordings and confirmed tracks in the unfinished tail.
             end = max(checkpoint.offset, checkpoint.window_start + 1 / fps)
-            self.commit_window(connection, job, checkpoint, dirty, end, stop)
+            self.commit_window(connection, job, checkpoint, dirty, end, stop, scene=None)
         self.database.finish_index(connection, job)
 
-    def commit_window(self, connection, job, checkpoint, dirty, end, stop):
+    def commit_window(self, connection, job, checkpoint, dirty, end, stop, scene=None):
         self._check_stop(stop)
         observed = []
         for track in dirty.values():
             row = evidence(track)
             if row.best is not None:
-                row.best.key = self.media.publish_crop(track_identity(job["id"], row.key), row.best.jpeg)
-                row.best.jpeg = None
+                row.best.key = crop_key(job["id"], row.key)
             observed.append(row)
         confirmed = {t.track_id: t for t in checkpoint.tracker.tracks()}
         confirmed.update(dirty)
         metadata = checkpoint.aggregate(confirmed, end)
         metadata.update(detect_fps=self.settings.sample_fps, detector=self.detector.identity)
         checkpoint.sequence += 1
-        window = Window(checkpoint.sequence, checkpoint.window_start, end, metadata)
+        vector = scene.vector() if scene else None
+        window = Window(checkpoint.sequence, checkpoint.window_start, end, metadata,
+                        scene.encoder.key if vector else None, vector)
         self._check_stop(stop)
         self.database.save_window(connection, job, window, observed, checkpoint.serialize())
+        if any(t.best is not None for t in observed):
+            self.database.evidence.flush_crops(connection, self.media)
         for track in dirty.values():
             track.best_crop = None
         dirty.clear()
@@ -160,6 +169,8 @@ class RecordingWorker:
             self.configure()
             self.database.initialize()
             with self.database.own_runtime() as connection:
+                self.database.evidence.flush_crops(connection, self.indexer.media)
+                self.database.recover(connection)
                 self.status = {"available": True}
                 self.started.set()
                 while not self.stop.is_set():
@@ -191,6 +202,7 @@ class RecordingWorker:
 
     def process_claim(self, connection, job):
         try:
+            self.database.evidence.flush_crops(connection, self.indexer.media)
             self.indexer.index(connection, job, self.stop, self.service_query)
         except ClaimLost:
             log.info("Discarded a stale recording claim for job %s", job["id"])
@@ -244,7 +256,7 @@ class IngestionService:
     def __init__(self, settings: Settings, database: Database, media: MediaStore, worker: RecordingWorker):
         self.settings, self.database, self.media, self.worker = settings, database, media, worker
 
-    def accept(self, source, source_key: str, recorded_start: datetime | None):
+    def accept(self, source, source_key: str, recorded_start: datetime | None, filename=None):
         self.worker.require_ready()
         source_key = source_key.strip()
         if not source_key or len(source_key) > 128 or not source_key.isprintable():
@@ -260,7 +272,7 @@ class IngestionService:
             self.worker.require_ready()
             key = self.media.promote_recording(staged, recording_id)
             recording = {
-                "id": recording_id, "source_key": source_key, "storage_key": key,
+                "id": recording_id, "source_key": source_key, "filename": filename, "storage_key": key,
                 "content_identity": staged.content_identity, "recorded_start": recorded_start,
                 "duration_sec": info.duration_sec,
             }
@@ -292,5 +304,10 @@ def build_service(settings: Settings) -> IngestionService:
             log.warning("Local ReID models could not be initialized", exc_info=True)
         decoder.initialize(torch)
         detector.initialize(torch)
+        try:
+            indexer.scene = load_scene(settings)
+        except Exception as exc:
+            log.exception("Scene encoder could not be initialized")
+            raise CapabilityError("scene_unavailable", "Check the local Cosmos model and dependencies.") from exc
 
     return IngestionService(settings, database, media, RecordingWorker(database, indexer, configure, identity))

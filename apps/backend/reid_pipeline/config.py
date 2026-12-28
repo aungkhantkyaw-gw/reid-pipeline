@@ -18,6 +18,9 @@ class Settings:
     web_port: int = 3000
     reid_manifest: Path | None = None
     zones_path: Path | None = None
+    scene_model: str = "auto"
+    reference_ttl: int = 86400
+    reference_max_bytes: int = 1_000_000_000
 
     def __post_init__(self):
         dimensions = (self.sample_fps, self.window_sec, self.stride_sec)
@@ -27,6 +30,8 @@ class Settings:
             raise ValueError("Window stride cannot exceed window length.")
         if self.max_upload_bytes < 1 or self.gpu < 0:
             raise ValueError("Upload limit must be positive and the GPU index non-negative.")
+        if not (1 <= self.reference_ttl < 2**31 and 1 <= self.reference_max_bytes < 2**63):
+            raise ValueError("Reference cache limits must be positive.")
         if not all(1 <= port <= 65535 for port in (self.api_port, self.web_port)):
             raise ValueError("Local service ports must be between 1 and 65535.")
 
@@ -41,6 +46,9 @@ class Settings:
         reid_manifest = os.environ.get("REID_MODEL_MANIFEST") or media_root / "dlp02-models" / "reid-manifest.json"
         return cls(
             dsn=dsn,
+            scene_model=os.environ.get("REID_SCENE_MODEL", "auto"),
+            reference_ttl=int(os.environ.get("REID_REFERENCE_TTL", 86400)),
+            reference_max_bytes=int(os.environ.get("REID_REFERENCE_MAX_BYTES", 1_000_000_000)),
             zones_path=Path(os.environ.get("REID_ZONES_PATH", "zones.yaml")),
             media_root=media_root,
             detector_manifest=Path(manifest),

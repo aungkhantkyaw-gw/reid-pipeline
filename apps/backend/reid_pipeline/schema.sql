@@ -94,3 +94,41 @@ CREATE TABLE IF NOT EXISTS identity_outcome (
     FOREIGN KEY (track_id, crop_revision) REFERENCES track_crop(track_id, revision),
     CHECK ((state = 'succeeded') = (vector IS NOT NULL))
 );
+
+-- Existing content-addressed JPEGs keep their original keys and digest in the filename.
+ALTER TABLE track_crop ADD COLUMN IF NOT EXISTS snapshot_sha256 text;
+ALTER TABLE track_crop ADD COLUMN IF NOT EXISTS best_ts timestamptz;
+ALTER TABLE recording ADD COLUMN IF NOT EXISTS capture_start timestamp;
+ALTER TABLE clip_window ADD COLUMN IF NOT EXISTS wall_ts timestamptz;
+ALTER TABLE clip_window ADD COLUMN IF NOT EXISTS scene_model text;
+ALTER TABLE clip_window ADD COLUMN IF NOT EXISTS scene_vector halfvec;
+
+-- Committed winners waiting for atomic publication to the run directory.
+CREATE TABLE IF NOT EXISTS crop_publication (
+    track_id uuid PRIMARY KEY,
+    revision integer NOT NULL,
+    jpeg bytea NOT NULL,
+    FOREIGN KEY (track_id, revision) REFERENCES track_crop(track_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS reid_query_references (
+    id uuid PRIMARY KEY,
+    pixels bytea NOT NULL,
+    preview bytea NOT NULL,
+    candidates jsonb NOT NULL,
+    embeddings jsonb NOT NULL DEFAULT '{}',
+    image_hash bytea NOT NULL,
+    detector_identity bytea NOT NULL,
+    expires_at timestamptz NOT NULL,
+    bytes bigint GENERATED ALWAYS AS (
+        octet_length(pixels)::bigint + octet_length(preview)
+        + octet_length(candidates::text) + octet_length(embeddings::text)
+    ) STORED,
+    UNIQUE(image_hash, detector_identity)
+);
+CREATE INDEX IF NOT EXISTS reid_reference_expiry ON reid_query_references(expires_at);
+
+CREATE TABLE IF NOT EXISTS stream_groups (
+    name text PRIMARY KEY,
+    members text[] NOT NULL
+);

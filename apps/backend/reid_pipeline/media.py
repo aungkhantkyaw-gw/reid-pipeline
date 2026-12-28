@@ -64,14 +64,10 @@ class MediaStore:
         self._publish(staged.path, self.resolve(key))
         return key
 
-    def publish_crop(self, track_id: UUID, jpeg: bytes) -> str:
-        content_identity = hashlib.sha256(jpeg).hexdigest()
-        key = f"crops/{track_id}/{content_identity}.jpg"
+    def publish_crop(self, job_id: UUID, track_key: int, jpeg: bytes) -> str:
+        """Replace the single current JPEG only after its DB revision has committed."""
+        key = crop_key(job_id, track_key)
         destination = self.resolve(key)
-        if destination.is_file():
-            if destination.read_bytes() != jpeg:
-                raise OSError("The managed snapshot does not match its content identity.")
-            return key
         descriptor, filename = tempfile.mkstemp(dir=self.staging)
         temporary = Path(filename)
         try:
@@ -94,3 +90,7 @@ class MediaStore:
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
+
+
+def crop_key(job_id: UUID, track_key: int) -> str:
+    return f"crops/{job_id}/{track_key}.jpg"

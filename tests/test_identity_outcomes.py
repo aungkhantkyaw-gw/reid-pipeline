@@ -49,7 +49,12 @@ def selected_crop(job, media, track_key, label, offset, size=(24, 16), color=(30
     image = Image.new("RGB", size, color)
     stream = io.BytesIO()
     image.save(stream, "JPEG")
-    key = media.publish_crop(track_identity(job["id"], track_key), stream.getvalue())
+    # Legacy immutable files remain readable alongside new run-scoped snapshots.
+    from hashlib import sha256
+    key = f"crops/{track_identity(job['id'], track_key)}/{sha256(stream.getvalue()).hexdigest()}.jpg"
+    path = media.resolve(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(stream.getvalue())
     crop = Crop(size[0] * size[1], offset, size[1], key=key)
     return Track(track_key, label, (0.0, 0.0, 1.0, 1.0), 0.0, offset, best=crop)
 
@@ -256,3 +261,48 @@ def test_TC16_finish_current_outcome_rows_and_skip_unsupported_crops(database, t
     assert receipt["state"] == "complete"
     assert receipt["failure"] is None
     assert receipt["counts"] == {"pending": 0, "searchable": 2, "failed": 0, "skipped": 1}
+
+
+@pytest.mark.integration
+def test_one_jpeg_per_run_and_track_survives_rollback_and_publication_failure(database, tmp_path, monkeypatch):
+    from reid_pipeline.media import crop_key
+
+    media = MediaStore(tmp_path)
+    with database.connect() as conn:
+        job, _ = indexed_job(database, conn, media, [])
+        key = crop_key(job["id"], 1)
+        path = media.resolve(key)
+
+        def publish(height):
+            stream = io.BytesIO()
+            Image.new("RGB", (12, height), "navy").save(stream, "JPEG", quality=92)
+            crop = Crop(12 * height, 1, height, key=key, jpeg=stream.getvalue())
+            track = Track(1, "person", (0., 0., 1., 1.), 0., 1., best=crop)
+            database.evidence.publish(conn, job, [track])
+
+        with conn.transaction():
+            publish(20)
+        database.evidence.flush_crops(conn, media)
+        original = path.read_bytes()
+        with pytest.raises(RuntimeError), conn.transaction():
+            publish(30)
+            raise RuntimeError("Simulate rollback")
+        database.evidence.flush_crops(conn, media)
+        assert path.read_bytes() == original
+        with conn.transaction():
+            publish(25)
+            publish(24)
+        with monkeypatch.context() as patch:
+            def fail(*args):
+                raise OSError("Disk full")
+            patch.setattr(media, "publish_crop", fail)
+            with pytest.raises(OSError):
+                database.evidence.flush_crops(conn, media)
+        assert path.read_bytes() == original
+    with database.connect() as conn:
+        database.evidence.flush_crops(conn, media)
+        assert list(path.parent.iterdir()) == [path]
+        with Image.open(path) as crop:
+            assert crop.size == (12, 25)
+        assert conn.execute("SELECT current_crop_revision FROM track").fetchone()["current_crop_revision"] == 2
+        assert conn.execute("SELECT * FROM crop_publication").fetchall() == []

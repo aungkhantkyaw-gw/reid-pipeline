@@ -1,65 +1,68 @@
-"""Local reference images and compatible current-crop cosine search."""
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+"""Standalone implementation of the Semantic VA ReID search contract."""
+from base64 import b64decode, urlsafe_b64encode
+from contextlib import contextmanager
+from datetime import datetime
 from io import BytesIO
-import json
 import math
-from threading import Lock
-from uuid import UUID, uuid4
+import struct
+from threading import BoundedSemaphore
+from typing import Literal
+from uuid import UUID
 
-from PIL import Image, ImageOps
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from PIL import Image
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .match_media import PlaybackService
+from .ranking import CURRENT, model_params, rank, time_bounds
+from .references import MAX_CANDIDATES, References, SearchError, cache_key, decode_photo, unpack_vector
 from .reid import CLASS_FAMILIES, IdentityInput
 from .video import CapabilityError
 
-PHOTO_BYTES = 10 * 1024**2
-MAX_PIXELS = 16_000_000
-MAX_RESULTS_SCANNED = 500
-LIFETIME = timedelta(minutes=15)
-
-
-class SearchError(Exception):
-    def __init__(self, status, code, message):
-        super().__init__(message)
-        self.status, self.code = status, code
+_MEDIA_ID = struct.Struct("!16sqi")
 
 
 class SearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     reference_id: UUID
-    candidate_id: int = Field(strict=True, ge=0, lt=100)
+    candidate_id: int = Field(strict=True, ge=0, lt=MAX_CANDIDATES)
+    scene_text: str = Field(default="", max_length=4096)
+    ranking_order: Literal["reid_first", "scene_first"] = "reid_first"
     source_keys: list[str] | None = Field(default=None, max_length=100)
-    since: AwareDatetime | None = None
-    until: AwareDatetime | None = None
+    streams: list[str] | None = None
+    stream_groups: list[str] = Field(default_factory=list)
+    since: datetime | None = None
+    until: datetime | None = None
+    clock: Literal["ingest", "capture", "recorded"] = "recorded"
     top_k: int = Field(default=20, strict=True, ge=1, le=100)
 
     @model_validator(mode="after")
     def check_bounds(self):
-        if self.since and self.until and self.since > self.until:
-            raise ValueError("The start must precede the end.")
+        if self.streams is not None and self.source_keys is not None:
+            raise ValueError("Specify streams or source_keys.")
+        try:
+            time_bounds(self)
+        except (SearchError, OverflowError, OSError) as exc:
+            raise ValueError("Invalid time range.") from exc
         return self
 
 
-@dataclass
-class Reference:
-    image: Image.Image
-    candidates: list[dict]
-    vectors: dict = field(default_factory=dict)
-
-
-def decode_photo(data):
-    if len(data) > PHOTO_BYTES:
-        raise SearchError(413, "photo_too_large", "Choose a photo up to 10 MiB.")
-    try:
-        with Image.open(BytesIO(data), formats=["JPEG", "PNG"]) as image:
-            if image.width * image.height > MAX_PIXELS:
-                raise SearchError(413, "photo_too_large", "Choose a photo up to 16 megapixels.")
-            if getattr(image, "n_frames", 1) != 1:
-                raise ValueError("Animated photo")
-            return ImageOps.exif_transpose(image).convert("RGB")
-    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
-        raise SearchError(422, "invalid_photo", "Choose a single valid JPEG or PNG image.") from exc
+def eligible_boxes(detections, width: int, height: int) -> list[dict]:
+    """Keep valid normalized boxes with at least one pixel on each axis."""
+    boxes = []
+    for label, score, raw_box in detections:
+        if label not in CLASS_FAMILIES or not math.isfinite(score) or not all(map(math.isfinite, raw_box)):
+            continue
+        x1, y1, x2, y2 = box = [max(0.0, min(1.0, value)) for value in raw_box]
+        if x1 >= x2 or y1 >= y2:
+            continue
+        if (x2 - x1) * width < 1 or (y2 - y1) * height < 1:
+            continue
+        boxes.append({"class": label, "box": box, "score": score})
+    boxes.sort(key=lambda box: -box["score"])
+    return [
+        {"id": index, "class": box["class"], "box": box["box"]}
+        for index, box in enumerate(boxes[:MAX_CANDIDATES])
+    ]
 
 
 def pixel_box(image, box):
@@ -69,54 +72,21 @@ def pixel_box(image, box):
 
 
 def candidates_for(image, detections):
-    candidates = []
-    for detection in detections:
-        if detection.label not in CLASS_FAMILIES or not all(map(math.isfinite, detection.box)):
-            continue
-        box = [min(1, max(0, value)) for value in detection.box]
-        if (box[2] - box[0]) * image.width < 1 or (box[3] - box[1]) * image.height < 1:
-            continue
-        candidates.append({"id": len(candidates), "class": detection.label, "box": box})
-        if len(candidates) == 100:
-            break
-    return candidates
+    return eligible_boxes(((d.label, d.score, d.box) for d in detections), image.width, image.height)
 
 
-# Use the same current crop and model checks for ranking and opening a match.
-CURRENT = """
-    FROM track t
-    JOIN import_job j ON j.id = t.tracking_run_id AND j.recording_id = t.recording_id
-    JOIN recording r ON r.id = j.recording_id
-    JOIN track_crop c ON c.track_id = t.id AND c.revision = t.current_crop_revision
-    JOIN identity_outcome o ON o.track_id = t.id AND o.crop_revision = c.revision
-      AND o.model_identity = (j.active_reid_models ->> t.object_class)
-    WHERE j.recording_indexed AND o.state = 'succeeded' AND o.vector IS NOT NULL
-      AND o.model_identity = %(model)s AND o.model_family = %(family)s
-      AND o.checkpoint_identity = %(checkpoint)s AND o.preprocess_version = %(preprocess)s
-      AND t.object_class = ANY(%(classes)s)
-"""
-OCCURRENCE = "(r.recorded_start + c.media_offset_sec * interval '1 second')"
+def media_id(run_id: UUID, track_key: int, revision: int) -> str:
+    return urlsafe_b64encode(_MEDIA_ID.pack(run_id.bytes, track_key, revision)).decode()
 
 
-def model_params(model):
-    return dict(model=model.key, family=model.family, checkpoint=model.checkpoint, preprocess=model.preprocess,
-                classes=[label for label, family in CLASS_FAMILIES.items() if family == model.family])
-
-
-def ranked_rows(database, req, result):
-    params = dict(model_params(result.model), vector=json.dumps(result.vector, allow_nan=False),
-                  sources=req.source_keys, since=req.since, until=req.until, limit=MAX_RESULTS_SCANNED)
-    with database.connect() as conn:
-        return conn.execute(f"""
-            SELECT t.id, c.revision, t.object_class, r.id AS recording_id, r.source_key,
-                   c.snapshot_key, r.storage_key, r.content_identity, c.media_offset_sec, {OCCURRENCE} AS recorded_at,
-                   o.vector <=> %(vector)s::halfvec AS distance
-            {CURRENT}
-              AND (%(sources)s::text[] IS NULL OR r.source_key = ANY(%(sources)s))
-              AND (%(since)s::timestamptz IS NULL OR {OCCURRENCE} >= %(since)s)
-              AND (%(until)s::timestamptz IS NULL OR {OCCURRENCE} <= %(until)s)
-            ORDER BY distance, t.id LIMIT %(limit)s
-        """, params).fetchall()
+def parse_media_id(value: str) -> tuple[UUID, int, int]:
+    try:
+        if len(value) != 40:
+            raise ValueError
+        raw_id, track_key, revision = _MEDIA_ID.unpack(b64decode(value, altchars=b"-_", validate=True))
+        return UUID(bytes=raw_id), track_key, revision
+    except (ValueError, struct.error) as exc:
+        raise SearchError(410, "stale_match", "This object result is unavailable. Search again.") from exc
 
 
 class Search:
@@ -124,97 +94,99 @@ class Search:
         self.worker = ingestion.worker
         self.database = ingestion.database
         self.media = ingestion.media
-        self.references = {}
-        self.matches = {}
-        self.lock = Lock()
+        self.playback = PlaybackService(self.media.resolve("thumbnails/playback"))
+        self.references = References(self.database, ingestion.settings)
+        self.slots = BoundedSemaphore(1)
 
-    def _remember(self, cache, value, expires, limit):
-        key = uuid4()
-        with self.lock:
-            if len(cache) >= limit:
-                del cache[next(iter(cache))]
-            cache[key] = (expires, value)
-        return key
-
-    def _read(self, cache, key, kind):
-        with self.lock:
-            now = datetime.now(timezone.utc)
-            for expired in [k for k, (end, _) in cache.items() if end <= now]:
-                del cache[expired]
-            if key not in cache:
-                raise SearchError(410, kind + "_expired", "This " + kind + " expired. Start a new search.")
-            return cache[key][1]
-
-    def upload(self, data):
-        image = decode_photo(data)
+    @contextmanager
+    def prepare(self):
+        if not self.slots.acquire(blocking=False):
+            raise SearchError(429, "busy", "Reference preparation is busy. Try again shortly.")
         try:
-            detections = self.worker.query(lambda: self.worker.indexer.detector.detect_photo(image))
+            self.worker.require_ready()
+            yield
         except CapabilityError:
             raise
         except (RuntimeError, ValueError, OSError) as exc:
-            raise SearchError(503, "detection_failed", "Cannot detect objects in this photo.") from exc
-        candidates = candidates_for(image, detections)
-        if not candidates:
-            return {"reference_id": None, "candidates": [], "preview_url": None, "expires_at": None}
-        expires = datetime.now(timezone.utc) + LIFETIME
-        key = self._remember(self.references, Reference(image, candidates), expires, 4)
-        return {"reference_id": key, "candidates": candidates, "expires_at": expires,
-                "preview_url": f"/v1/references/{key}/preview"}
+            raise SearchError(503, "reference_failed", "Cannot process the selected reference.") from exc
+        finally:
+            self.slots.release()
+
+    def upload(self, data):
+        with self.prepare():
+            image = decode_photo(data)
+            detector = self.worker.indexer.detector
+            key = cache_key(image, detector)
+            row = self.references.reuse(key)
+            if row is None:
+                detections = self.worker.query(lambda: detector.detect_photo(image))
+                candidates = candidates_for(image, detections)
+                if not candidates:
+                    result = {"reference_id": None, "candidates": [], "preview_url": None, "expires_at": None}
+                    if image.height < getattr(detector, "height", 640):
+                        result["retry_height"] = getattr(detector, "height", 640)
+                    return result
+                row = self.references.save(image, candidates, key)
+            ref = row["id"]
+            return {"reference_id": ref, "candidates": row["candidates"], "expires_at": row["expires_at"],
+                    "preview_url": f"/v1/references/{ref}/preview"}
 
     def preview(self, key):
-        image = self._read(self.references, key, "reference").image
-        out = BytesIO()
-        image.save(out, "JPEG", quality=90)
-        return out.getvalue()
+        return self.references.read(key, "preview")
 
     def _embed(self, ref, index):
-        candidate = ref.candidates[index]
+        row = self.references.read(ref)
+        if index >= len(row["candidates"]):
+            raise SearchError(422, "invalid_candidate", "Select an object in this photo.")
+        candidate = row["candidates"][index]
         label = candidate["class"]
         encoder = self.worker.identity.encoder
         model = encoder.model_for(label)
-        cached = ref.vectors.get(index)
-        if cached and cached.model == model:
+        cached = unpack_vector(row["embeddings"].get(str(index)), model, index)
+        if cached:
             return cached
-        crop = ref.image.crop(pixel_box(ref.image, candidate["box"]))
-        results = encoder.vectorize([IdentityInput(index, label, crop)], self.worker.stop)
+        with Image.open(BytesIO(row["pixels"])) as image:
+            crop = image.crop(pixel_box(image, candidate["box"]))
+        inputs = [IdentityInput(index, label, crop)]
+        results = self.worker.query(lambda: encoder.vectorize(inputs, self.worker.stop))
         if not results or results[0].state != "succeeded" or results[0].model != model:
             raise SearchError(503, "embedding_failed", "The selected object could not be embedded.")
-        ref.vectors[index] = results[0]
+        self.references.cache_embedding(ref, index, results[0])
         return results[0]
 
     def search(self, req):
-        ref = self._read(self.references, req.reference_id, "reference")
-        if req.candidate_id >= len(ref.candidates):
-            raise SearchError(422, "invalid_candidate", "Select an object in this photo.")
-        result = self.worker.query(lambda: self._embed(ref, req.candidate_id))
+        scene = None
+        with self.prepare():
+            result = self._embed(req.reference_id, req.candidate_id)
+            text = req.scene_text.strip()
+            if text:
+                encoder = self.worker.indexer.scene
+                if not encoder:
+                    raise SearchError(422, "scene_unavailable", "Scene ranking needs a local Cosmos model.")
+                scene = encoder.key, self.worker.query(lambda: encoder.text(text))
         hits = []
-        for row in ranked_rows(self.database, req, result):
-            try:
-                if not all(self.media.resolve(row[k]).is_file() for k in ("snapshot_key", "storage_key")):
-                    continue
-            except (OSError, ValueError):
-                continue
-            if not math.isfinite(row["distance"]):
-                continue
-            key = self._remember(self.matches, (row, result.model), datetime.now(timezone.utc) + LIFETIME, 1000)
+        for row in rank(self.database, self.media, req, result, scene):
+            key = media_id(row["job_id"], row["track_key"], row["revision"])
             hits.append({
                 "match_id": key, "source_key": row["source_key"], "class": row["object_class"],
                 "recorded_at": row["recorded_at"], "offset_sec": row["media_offset_sec"],
                 "cue_sec": min(5.0, row["media_offset_sec"]), "score": 1 - row["distance"],
                 "snapshot_url": f"/v1/matches/{key}/snapshot", "excerpt_url": f"/v1/matches/{key}/excerpt",
             })
-            if len(hits) == req.top_k:
-                break
-        return {"effective_mode": "similarity", "matches": hits}
+        return {"effective_mode": req.ranking_order if scene else "similarity", "matches": hits}
 
     def match(self, key):
-        row, model = self._read(self.matches, key, "match")
+        job, track, revision = parse_media_id(key)
         with self.database.connect() as conn:
-            current = conn.execute(f"""
-                SELECT c.snapshot_key, r.storage_key, r.content_identity, c.media_offset_sec
-                {CURRENT} AND t.id = %(id)s AND c.revision = %(revision)s AND r.id = %(recording_id)s
-            """, {**row, **model_params(model)}).fetchone()
-        if (not current or any(current[k] != row[k] for k in current)
-                or self.worker.identity.encoder.model_for(row["object_class"]) != model):
-            raise SearchError(410, "stale_match", "The matched object changed. Search again.")
-        return current
+            row = conn.execute("SELECT object_class FROM track WHERE tracking_run_id=%s AND track_key=%s",
+                               (job, track)).fetchone()
+            if row and row["object_class"] in CLASS_FAMILIES:
+                self.worker.require_ready()
+                model = self.worker.identity.encoder.model_for(row["object_class"])
+                current = conn.execute(f"""
+                    SELECT c.snapshot_key, c.snapshot_sha256, r.storage_key, r.content_identity, c.media_offset_sec
+                    {CURRENT} AND j.id = %(job)s AND t.track_key = %(track)s AND c.revision = %(revision)s
+                """, dict(model_params(model), job=job, track=track, revision=revision)).fetchone()
+                if current:
+                    return current
+        raise SearchError(410, "stale_match", "The matched object changed. Search again.")

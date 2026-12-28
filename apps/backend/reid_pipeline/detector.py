@@ -97,16 +97,23 @@ class TorchDetector:
 
     def detect_photo(self, image) -> list[Detection]:
         import numpy as np
+        from PIL import Image
+        from .references import MAX_PIXELS, SearchError
 
-        if detector_input_width(image.width, image.height, self.height) > 8192:
-            raise ValueError("Detector input aspect ratio is unsupported.")
-        rgb = self.torch.from_numpy(np.array(image)).permute(2, 0, 1).contiguous()
-        return self.detect(rgb.to(f"cuda:{self.gpu}"))
+        width = detector_input_width(image.width, image.height, self.height)
+        if width * self.height > MAX_PIXELS:
+            raise SearchError(413, "photo_too_large", "The photo is too wide for the detector input height.")
+        reduced = image.resize((width, self.height), Image.Resampling.BILINEAR)
+        rgb = self.torch.from_numpy(np.array(reduced)).permute(2, 0, 1).contiguous()
+        return self._infer(rgb.to(f"cuda:{self.gpu}"))
 
     def detect(self, rgb) -> list[Detection]:
-        torch = self.torch
-        with torch.inference_mode():
+        with self.torch.inference_mode():
             tensor, _ = _resize(rgb, self.height)
+            return self._infer(tensor)
+
+    def _infer(self, tensor):
+        with self.torch.inference_mode():
             boxes, scores, labels = self.module(tensor.unsqueeze(0).float() / 255.0)
             if boxes.ndim != 2 or boxes.shape[1] != 4 or scores.shape != labels.shape or scores.shape != boxes.shape[:1]:
                 raise ValueError("The configured detector returned an invalid output shape.")

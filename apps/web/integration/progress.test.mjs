@@ -53,6 +53,13 @@ test("Import a file and open the selected object's ReID match", async () => {
     await page.waitForFunction(() => document.querySelector("video")?.readyState >= 1);
     assert.equal(await page.locator(".hit").count(), 1);
     assert.equal(await page.locator(".hit img").evaluate(image => image.naturalWidth), 60);
+    await page.getByLabel("Scene description").fill("street");
+    await find.click();
+    await page.getByText("ReID matches reranked by scene.", { exact: false }).waitFor();
+    await page.getByLabel("Ranking with scene text").selectOption("scene_first");
+    await find.click();
+    await page.getByText("ReID matches within selected scenes.", { exact: false }).waitFor();
+    assert.equal(await page.locator(".hit").count(), 1);
   } finally {
     await browser.close();
   }

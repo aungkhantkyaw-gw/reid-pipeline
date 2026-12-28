@@ -1,3 +1,6 @@
+from hashlib import sha256
+from io import BytesIO
+
 from PIL import Image
 
 from .reid import BATCH_SIZE, UNSUPPORTED, IdentityInput, IdentityResult
@@ -24,7 +27,11 @@ class IdentityIndexer:
                 outcomes.append(IdentityResult(key, model, "skipped", failure="unsupported_class"))
                 continue
             try:
-                with Image.open(self.media.resolve(crop["snapshot_key"]), formats=["JPEG"]) as image:
+                path = self.media.resolve(crop["snapshot_key"])
+                data = path.read_bytes()
+                if sha256(data).hexdigest() != (crop["snapshot_sha256"] or path.stem):
+                    raise ValueError("Crop digest mismatch")
+                with Image.open(BytesIO(data), formats=["JPEG"]) as image:
                     rgb = image.convert("RGB")
             except (OSError, ValueError, Image.DecompressionBombError):
                 outcomes.append(IdentityResult(key, model, "failed", failure="crop_unavailable"))

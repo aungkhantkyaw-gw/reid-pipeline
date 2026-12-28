@@ -4,7 +4,7 @@ The standalone app owns its recording library, crops and PostgreSQL schema. Sema
 
 ## 1. Ingestion
 
-[Compare the two ingestion pipelines side by side](ingestion-comparison.svg). The Semantic VA column follows the resident recorded-file import with detection, appearance and ReID enabled. The separate ingestion process can run ReID directly after indexing. Branches show data dependencies and do not imply simultaneous GPU execution.
+[Earlier comparison before adding optional scene indexing](ingestion-comparison.svg). The Semantic VA column follows the resident recorded-file import with detection, appearance and ReID enabled. The separate ingestion process can run ReID directly after indexing. Branches show data dependencies and do not imply simultaneous GPU execution.
 
 Both systems default to 2 fps detection, a 640 px input height and a 0.35 minimum score. The standalone detector manifest can override height and score for both recordings and reference photos. The two FastReID artifact hashes match across the manifests, but the person preprocessing versions differ. Keep those person vectors in separate comparison sets.
 
@@ -17,16 +17,17 @@ Both systems default to 2 fps detection, a 640 px input height and a 0.35 minimu
 - [Display clock](../apps/backend/reid_pipeline/recording_decode.py) and [ByteTrack](../apps/backend/reid_pipeline/bytetrack.py) are copied from Semantic VA. File frames use their display timestamps relative to the video stream start. The detector uses the last accepted timestamp for sampling, including the source's zero-time initialization behavior.
 - [Crop selection](../apps/backend/reid_pipeline/tracking.py) starts on confirmation. Compare the rounded box height in original-frame pixels. Keep the earlier crop on ties. Truncate coordinates to integers, clip to the frame and skip crops smaller than four pixels on either axis. Save the selected frame offset and encode RGB at JPEG quality 92. The database stores this height in `height_px` independently of the cropped area.
 - [Window timing](../apps/backend/reid_pipeline/checkpoint.py) follows the decoded frames, including a detector sample on the closing boundary. Regular windows need eight frames. Keep per-class peak simultaneous counts, unique track IDs, paths, zone counts and dwell. Optional `REID_ZONES_PATH` points to the source YAML polygon format keyed by the recording's source identifier.
-- The standalone worker retains timestamps instead of building Cosmos input tensors. It flushes remaining evidence at EOF, including short recordings and retired tracks. File bytes, crop revisions and checkpoints remain in standalone storage.
+- With Cosmos loaded, each full five-second window samples eight evenly spaced RGB frames. The stride is four seconds. The worker embeds a 448 × 448 batch in bfloat16, normalizes the result and stores its vector and model identity beside the window metadata. Short recordings and the unfinished tail retain confirmed tracks without inventing a scene vector.
+- On restart the worker rebuilds overlapping scene frames from a seek to the first saved frame. It replays the file if timing differs. The saved tracker, sampling clock and pipeline identity protect the boundary. Retry a stopped or incomplete job with **Retry import** or `POST /v1/imports/{job_id}/retry` after fixing the cause.
 - Version 2 checkpoints retain ByteTrack state and the previous winning height. Old imports are left intact. Reimport a recording to apply the new tracking and crop rules to an earlier run. Version 1 checkpoints cannot resume under the new pipeline identity.
 
-The media store publishes a JPEG before a transaction advances the track's current revision, detection window and checkpoint. Once the recording is indexed, the worker loads the saved JPEG and embeds up to four current crops at a time. Entering the embedding stage retries failed current revisions once. The write checks the job generation, track, revision and active model. Unsupported objects are skipped. A missing or failed supported outcome prevents completion.
+One transaction saves the winning JPEG in `crop_publication`, advances the current revision and commits the window and checkpoint. The worker verifies the digest, atomically replaces `crops/<job_id>/<track_key>.jpg` and clears the pending publication. A failed write can be replayed. Earlier revisions are metadata history. Old immutable JPEGs remain readable at their previous keys. Once the recording is indexed, the worker loads the saved JPEG and embeds up to four current crops at a time. Entering the embedding stage retries failed current revisions once. The write checks the job generation, track, revision and active model. Unsupported objects are skipped. A missing or failed supported outcome prevents completion.
 
 ## 2. Search
 
 ![Reference photo through object selection and cosine ranking to verified media](reid-search.svg)
 
-`POST /v1/references` accepts one JPEG or PNG in the `photo` field, up to 10 MiB and 16 megapixels. Orientation is applied before detection. Boxes are normalized left, top, right, bottom. The UI selects a sole candidate automatically. For multiple candidates the operator picks a box or a list entry. An empty candidate list means there is no eligible object.
+`POST /v1/references` accepts one JPEG or PNG in the `photo` field, up to 5 MiB and 20 megapixels. The service applies orientation, resizes with PIL bilinear to the configured detector height and even width, then keeps up to 100 valid boxes ordered by descending confidence. Boxes are normalized left, top, right, bottom. The UI selects a sole candidate automatically. For multiple candidates the operator picks a box or a list entry. An empty candidate list means there is no eligible object.
 
 `POST /v1/search` accepts the returned reference UUID and a candidate ID scoped to it. The request below illustrates an inclusive recorded-time filter.
 
@@ -41,9 +42,20 @@ The media store publishes a JPEG before a transaction advances the track's curre
 }
 ```
 
-Omit `source_keys` for all sources. An empty list matches none. Time is the recording start plus the crop's original offset. An unknown start remains eligible only without time bounds. Matches require the same active model, family, checkpoint and preprocessing version. Car, bus and truck share a vehicle embedding space. Each hit is a track occurrence, and similarity is a retrieval score, not a probability of identity.
+Omit `source_keys` for all sources. An empty list matches none. Alternatively, pass `streams` and/or `stream_groups`. Groups form a union intersected with any selected streams. Create or replace a named group using `POST /v1/stream-groups` with `{"name":"Lobby cameras","members":["Lobby"]}`. Use `GET /v1/stream-groups` to list them.
 
-The query orders by cosine distance and track UUID. The service checks up to 500 candidates for available media and returns up to `top_k` (1–100). A successful current crop can be searched while other crops are still processing. Match URLs resolve against the current revision. The excerpt is a silent H.264 MP4 covering up to five seconds on each side. The cue is relative to its start. An expired reference or changed match returns HTTP 410. Reference images and match handles are process-local, valid for up to 15 minutes, with capacity for four photos and 1,000 matches. Restarting clears them.
+The default `clock="recorded"` uses the recording start plus the crop's original offset. `ingest` uses the ingestion wall clock and `capture` uses the local MEVA timestamp from a source name or uploaded filename such as `cam.2026-01-01.12-00-00.12-05-00.mp4`. Capture bounds preserve the camera wall clock, dropping any supplied UTC offset. An unknown start remains eligible only without time bounds. Matches require the same active model, family, checkpoint and preprocessing version. Car, bus and truck share a vehicle embedding space. Each hit is a track occurrence, and similarity is a retrieval score, not a probability of identity.
+
+The query orders by cosine distance, import UUID and track number. The service checks up to 500 candidates for available media and returns up to `top_k` (1–100). A successful current crop can be searched while other crops are still processing. Match URLs resolve against the current revision. The excerpt is a silent H.264 MP4 covering up to five seconds on each side. The cue is relative to its start. An expired reference or changed match returns HTTP 410. PostgreSQL caches oriented RGB pixels, a metadata-free JPEG preview up to 1280 px, candidates and model-specific vectors. The default budget is 1 GB and the TTL is 24 hours. Uploading the same pixels with the same detector refreshes expiry. A match ID encodes the run, track and crop revision and survives restart. Playback verifies the current crop and recording and caches 960 px maximum-side H.264 previews with byte-range support.
+
+### Scene ranking and API compatibility
+
+A blank `scene_text` gives plain ReID cosine search. With a local Cosmos model, provide a description and choose `ranking_order`.
+
+- `reid_first` retrieves up to five times the requested count, capped at 500, then uses reciprocal rank fusion with the nearest covering clip by midpoint. Uncovered hits keep their positions.
+- `scene_first` selects relevant clips containing eligible objects, then orders tracks inside them by ReID distance. If media is missing the query widens both candidate sets up to 500. The matched crop determines the playback offset and reported cosine score in both orders.
+
+The backend also accepts Semantic VA routes. Upload the `image` field to `POST /search/reid-images`, read candidates or preview via `GET /search/reid-images/{id}` or `GET /search/reid-images/{id}/image`, and submit `POST /search/reid` for a `hits` response. Open `GET /search/reid-objects/{id}/snapshot` or `GET /search/reid-objects/{id}/recording`. All routes retain loopback access controls.
 
 ## Pipeline comparison
 
@@ -54,7 +66,7 @@ The query orders by cosine distance and track UUID. The service checks up to 500
 | GPU scheduling | Worker yields between frames and batches | One waiting action, 30-second timeout |
 | FastReID | Market1501 person or VeRi vehicle | Same loaded models and direct bicubic resize |
 | Vector | L2-normalized 2,048 values persisted as halfvec | Normalize the query, compare compatible rows with cosine distance |
-| Durable state | Recording, track, crop revision, outcome, checkpoint | Read current rows, keep the query in memory |
+| Durable state | Recording, track, crop revision, outcome, checkpoint | Expiring PostgreSQL references, revision-bound media IDs |
 | Output | Job progress and outcome counts | Ranked snapshots, source, time, excerpt and cue |
 
 ## Source map
@@ -64,6 +76,7 @@ The query orders by cosine distance and track UUID. The service checks up to 500
 | `src/main.py`, `src/core/ingestion.py`, `src/core/detect.py`, `src/core/crops.py` | [Worker](../apps/backend/reid_pipeline/ingest.py), [tracker](../apps/backend/reid_pipeline/tracking.py), [evidence](../apps/backend/reid_pipeline/database.py) | Keep crop revision, original file offset and source independently of the appearance worker. |
 | `src/core/appearance_work.py`, `src/core/reid_work.py`, `src/core/reid_persistence.py` | [Current crop work](../apps/backend/reid_pipeline/identity_work.py), [schema](../apps/backend/reid_pipeline/schema.sql) | Replace the combined write and `track_appearance` join with `track`, `track_crop` and `identity_outcome`. |
 | `src/core/reid_models.py`, `src/core/reid_routing.py` | [Shared encoder](../apps/backend/reid_pipeline/reid.py), [manifest](../tests/fixtures/dlp02/reid-manifest.json) | Use the pinned direct RGB resize contract for both flows. Height × width is 384 × 128 for people and 256 × 256 for vehicles. |
-| `src/core/reid_search.py`, `src/api/routes.py` | [Search](../apps/backend/reid_pipeline/search.py), [media](../apps/backend/reid_pipeline/match_media.py), [API](../apps/backend/reid_pipeline/api.py), [page](../apps/web/app/search/page.js) | Own reference validation, cosine ranking and media access. No appearance score, Scene indexing, text or fusion. |
+| `src/core/reid_search.py`, `src/api/routes.py` | [Search](../apps/backend/reid_pipeline/search.py), [media](../apps/backend/reid_pipeline/match_media.py), [API](../apps/backend/reid_pipeline/api.py), [page](../apps/web/app/search/page.js) | Reuse candidate ordering and media IDs. [Reference cache](../apps/backend/reid_pipeline/references.py) and [ranking](../apps/backend/reid_pipeline/ranking.py) use the standalone schema. |
+| `src/clips.py`, `src/embed.py`, `src/core/search.py` | [Windows](../apps/backend/reid_pipeline/scene.py), [Cosmos](../apps/backend/reid_pipeline/cosmos.py) | Optional offline scene vectors and reciprocal rank fusion. |
 
 The [original plan](dev-loop-plan.md) records the earlier combined scope. This isolated implementation removes the Scene completion dependency for new work. Existing database columns and previously finalized receipts are left intact. An older import marked `scene_pending` retains its historical state. Its compatible successful current vectors can be searched.

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 async function post(path, options) {
   const response = await fetch("/api/v1/" + path, { method: "POST", ...options });
@@ -58,6 +58,33 @@ export default function SearchPage() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
+  const [sceneEnabled, setSceneEnabled] = useState(false);
+  const [groups, setGroups] = useState([]);
+  const [mode, setMode] = useState("similarity");
+  const [clock, setClock] = useState("recorded");
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer;
+    async function loadOptions() {
+      try {
+        const [status, available] = await Promise.all(["capabilities", "stream-groups"].map(async path => {
+          const response = await fetch("/api/v1/" + path, { signal: controller.signal });
+          return response.ok ? response.json() : null;
+        }));
+        if (controller.signal.aborted) return;
+        setSceneEnabled(Boolean(status?.scene?.available));
+        setGroups(available || []);
+        if (status && status.import?.code !== "starting" && available) return;
+      } catch {
+        if (controller.signal.aborted) return;
+      }
+      timer = setTimeout(loadOptions, 3000);
+    }
+    loadOptions();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, []);
+
   function choose(id) {
     setSelected(id);
     setHits(null);
@@ -74,7 +101,8 @@ export default function SearchPage() {
       const body = new FormData();
       body.set("photo", file);
       const data = await post("references", { body });
-      if (!data.candidates.length) throw new Error("No person, car, bus or truck found. Choose another photo.");
+      if (!data.candidates.length) throw new Error("No person, car, bus or truck found. " +
+        (data.retry_height ? "Try a photo at least " + data.retry_height + " px tall." : "Choose another photo."));
       setReference(data);
       if (data.candidates.length === 1) choose(data.candidates[0].id);
     } catch (problem) {
@@ -95,10 +123,17 @@ export default function SearchPage() {
       const request = { reference_id: reference.reference_id, candidate_id: selected, top_k: Number(form.get("count")) };
       const source = form.get("source").trim();
       if (source) request.source_keys = [source];
+      request.clock = clock;
+      if (form.get("group")) request.stream_groups = [form.get("group")];
+      if (sceneEnabled && form.get("scene")?.trim()) {
+        request.scene_text = form.get("scene").trim();
+        request.ranking_order = form.get("ranking");
+      }
       for (const field of ["since", "until"]) {
-        if (form.get(field)) request[field] = new Date(form.get(field)).toISOString();
+        if (form.get(field)) request[field] = clock === "capture" ? form.get(field) : new Date(form.get(field)).toISOString();
       }
       const data = await post("search", { headers: { "Content-Type": "application/json" }, body: JSON.stringify(request) });
+      setMode(data.effective_mode);
       setHits(data.matches);
     } catch (problem) {
       setError(problem.message);
@@ -114,11 +149,27 @@ export default function SearchPage() {
         <h2>Reference</h2>
         <form onSubmit={search}>
           <fieldset disabled={busy}>
-            <label>Photo · JPEG or PNG<input type="file" accept="image/jpeg,image/png" onChange={upload} /></label>
+            <label>Photo · JPEG or PNG · up to 5 MiB<input type="file" accept="image/jpeg,image/png" onChange={upload} /></label>
             {reference && <Candidates reference={reference} selected={selected} choose={choose} />}
+            {sceneEnabled && <>
+              <label>Scene description<input name="scene" placeholder="Optional, e.g. a busy street" maxLength={4096} /></label>
+              <label>Ranking with scene text<select name="ranking">
+                <option value="reid_first">ReID first · rerank by scene</option>
+                <option value="scene_first">Scene first · match within clips</option>
+              </select></label>
+            </>}
+            {groups.length > 0 && <label>Source group<select name="group">
+              <option value="">All groups</option>
+              {groups.map(group => <option key={group.name} value={group.name}>{group.name}</option>)}
+            </select></label>}
             <label>Source identifier<input name="source" placeholder="All sources" maxLength={128} /></label>
-            <label>From · local time<input name="since" type="datetime-local" step="1" /></label>
-            <label>Through · local time<input name="until" type="datetime-local" step="1" /></label>
+            <label>Time filter<select name="clock" value={clock} onChange={event => setClock(event.target.value)}>
+              <option value="recorded">Recording time</option>
+              <option value="capture">Capture time from filename</option>
+              <option value="ingest">Ingestion time</option>
+            </select></label>
+            <label>From · {clock === "capture" ? "camera" : "local"} time<input name="since" type="datetime-local" step="1" /></label>
+            <label>Through · {clock === "capture" ? "camera" : "local"} time<input name="until" type="datetime-local" step="1" /></label>
             <label>Maximum matches<input name="count" type="number" min="1" max="100" defaultValue="20" required /></label>
             <button type="submit" disabled={selected === null || busy}>{busy ? "Working…" : "Find matches"}</button>
           </fieldset>
@@ -128,7 +179,8 @@ export default function SearchPage() {
       <section className="panel" aria-label="Search results">
         <h2>Matches{hits && " · " + hits.length}</h2>
         <p role="status" className="muted">{!hits ? "Choose a photo and select one object." : hits.length ?
-          "Sorted by cosine similarity. Select a match to view the recording." : "No matching recordings in this range."}</p>
+          ({ similarity: "Sorted by cosine similarity.", reid_first: "ReID matches reranked by scene.",
+            scene_first: "ReID matches within selected scenes." }[mode] + " Select a match to view the recording.") : "No matching recordings in this range."}</p>
         {hits?.map(hit => <Match key={hit.match_id} hit={hit} />)}
       </section>
     </div>

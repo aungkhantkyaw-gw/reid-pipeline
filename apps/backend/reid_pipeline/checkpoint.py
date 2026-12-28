@@ -63,7 +63,7 @@ class Checkpoint:
         self.samples = self.samples[-600:]
 
     def push_frame(self, frame: Frame, window: float, stride: float) -> bool:
-        """ClipBuffer timing, retaining timestamps instead of tensors for a scene encoder."""
+        """Persist ClipBuffer timestamps so the decoder can restore overlapping scene windows."""
         self.pts, self.offset = frame.pts, frame.offset_sec
         if self.next_emit is None:
             self.next_emit = self.offset + window
@@ -120,8 +120,10 @@ class Checkpoint:
         }
 
 
-def locate_boundary(frames, checkpoint: Checkpoint):
+def locate_boundary(frames, checkpoint: Checkpoint, scene=None):
     for frame in frames:
+        if scene is not None:
+            scene.push(frame)
         if frame.pts == checkpoint.pts and math.isclose(frame.offset_sec, checkpoint.offset, abs_tol=1e-7):
             return
         if frame.offset_sec > checkpoint.offset + 1e-7:
@@ -129,15 +131,20 @@ def locate_boundary(frames, checkpoint: Checkpoint):
     raise VideoError("Decoded frames could not be aligned with the saved checkpoint.")
 
 
-def resume_frames(decoder, path, checkpoint: Checkpoint):
+def resume_frames(decoder, path, checkpoint: Checkpoint, scene=None):
     if checkpoint.pts is None:
         yield from decoder.frames(path)
         return
 
-    for seek_before in (checkpoint.offset, None):
+    start = checkpoint.window_start if scene is not None else checkpoint.offset
+    for seek_before in (start, None):
+        if scene is not None:
+            scene.frames.clear()
         iterator = decoder.frames(path, seek_before)
         try:
-            locate_boundary(iterator, checkpoint)
+            locate_boundary(iterator, checkpoint, scene)
+            if scene is not None and [f.offset_sec for f in scene.frames] != checkpoint.frame_times:
+                raise VideoError("The scene window could not be restored.")
         except VideoError:
             iterator.close()
             if seek_before is None:

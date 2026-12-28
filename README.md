@@ -4,7 +4,21 @@ Import recordings and search them by photo on one CUDA workstation. The worker d
 
 [Compare the two pipelines and inspect the source map](docs/reid-isolation.md) · [Ingestion HLD](docs/reid-ingestion.svg) · [Search HLD](docs/reid-search.svg)
 
-File ingestion uses Semantic VA ByteTrack and selects the tallest eligible sighting from confirmation onward. Existing imports keep their saved crops. Reimport old recordings to apply the new selection rule. The previous checkpoint format cannot resume under this tracker. Both FastReID routes use direct bicubic resize.
+File ingestion uses Semantic VA ByteTrack and selects the tallest eligible sighting from confirmation onward. Existing imports keep their saved crops. Reimport old recordings to apply the new selection rule. The previous checkpoint format cannot resume under this tracker. Both FastReID routes use direct bicubic resize. New crops share one run directory at `data/crops/<import_job_id>/<track_key>.jpg`. A taller observation replaces that track’s JPEG. Existing hash-named files stay readable. An interrupted publication resumes from the same PostgreSQL schema at startup.
+
+### Scene-assisted ReID
+
+The two FastReID models and detector suffice for photo search. For the Semantic VA scene branch, install the additional Python dependencies in the same CUDA environment and use a trusted local copy of `nvidia/Cosmos-Embed1-448p`. Its processor and model include executable Python code.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[scene]"
+# Optional when the model is already in the Hugging Face cache for this user.
+$env:REID_SCENE_MODEL = 'D:\models\Cosmos-Embed1-448p'
+```
+
+Use the actual snapshot folder containing `config.json`, model weights, tokenizer and code. The default `auto` checks the local Hugging Face cache offline and keeps photo search available if Cosmos cannot load. An explicit path makes model loading required. Use `off` to disable the scene branch. Start the backend as usual and check `GET /v1/capabilities` after startup. When `scene.available` is true, import recordings to populate scene vectors. Older runs retain photo search. Scene-first search requires covered clips produced with the active model. Reimport existing footage for that coverage.
+
+The app adds columns and tables to its existing schema on startup. Uploaded search photos and derived vectors now persist in PostgreSQL for up to 24 hours after the most recent upload of the same image, subject to a shared 1 GB limit. Configure `REID_REFERENCE_TTL` in seconds and `REID_REFERENCE_MAX_BYTES` in bytes. Disposable MP4 previews use up to 512 MiB under `data/thumbnails/playback` in normal operation.
 
 ## Local Docker database and pgAdmin
 
@@ -98,7 +112,7 @@ TC14 runs both pinned models on CUDA and compares the saved-crop pathway with th
 
 ## Search an imported recording
 
-Open [Search](http://127.0.0.1:3000/search), choose a JPEG or PNG, and select a detected person or vehicle. Set optional source and local time filters. Select **Find matches** and open a result to view the recorded occurrence. The [HTTP contract and diagrams](docs/reid-isolation.md) describe reference upload, search, snapshots and excerpts.
+Open [Search](http://127.0.0.1:3000/search), choose a JPEG or PNG, and select a detected person or vehicle. Choose a source, group or time range as needed. With Cosmos available, add a scene description and choose **ReID first** or **Scene first**. Leave the description empty for cosine similarity alone. Select **Find matches** and open a result to view the recorded occurrence. The [HTTP contract and diagrams](docs/reid-isolation.md) describe reference upload, search, snapshots and excerpts.
 
 Run `python -m pytest -q tests/test_search.py tests/test_browser_progress.py` in the configured environment. The integration tests use the test database, deterministic detector and encoder fixtures, and real media encoding. Browser verification also requires the production web build and Chromium described below.
 

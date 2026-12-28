@@ -18,6 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+scene = ["transformers==4.57.1", "einops==0.8.2", "accelerate>=1"]
 cuda = ["torch>=2.7", "torchvision>=0.22", "PyNvVideoCodec>=2.0"]
 test = ["httpx>=0.28", "pytest>=8"]
 

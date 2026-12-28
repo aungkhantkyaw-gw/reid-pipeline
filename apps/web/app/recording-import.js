@@ -80,6 +80,21 @@ export default function ImportPage() {
     }
   }
 
+  async function retry(job) {
+    setSubmitting(true);
+    setError("");
+    try {
+      const response = await fetch("/api/v1/imports/" + job.job_id + "/retry", { method: "POST" });
+      const updated = await response.json();
+      if (!response.ok) throw new Error(updated.message || "Cannot retry this import.");
+      setJobs(items => items.map(item => item.job_id === job.job_id ? { ...item, ...updated, failure: null } : item));
+    } catch (problem) {
+      setError(problem.message);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   const selected = jobs.find(job => job.job_id === selectedId) ?? (selectedId ? null : jobs[0]);
   return (
     <main>
@@ -111,6 +126,9 @@ export default function ImportPage() {
             </label>
           ) : <p className="muted">No imports available.</p>}
           {selected && <ImportProgress job={selected} />}
+          {["incomplete", "stopped"].includes(selected?.state) &&
+            <button type="button" disabled={submitting || !capability?.available}
+              onClick={() => retry(selected)}>Retry import</button>}
         </section>
       </div>
     </main>

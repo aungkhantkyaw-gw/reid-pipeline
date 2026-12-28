@@ -1,7 +1,9 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.resources import files
+from hashlib import sha256
 import json
+
 from uuid import UUID, uuid5
 
 import psycopg
@@ -9,6 +11,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from .capture_time import file_span
 from .reid import CLASS_FAMILIES
 from .tracking import Track
 
@@ -23,6 +26,8 @@ class Window:
     start: float
     end: float
     metadata: dict
+    scene_model: str | None = None
+    scene_vector: list[float] | None = None
 
 
 def track_identity(job_id: UUID, key: int) -> UUID:
@@ -44,10 +49,10 @@ class EvidenceStore:
                  Jsonb(track.details)),
             ).fetchone()
             if track.best is not None:
-                self._publish_crop(connection, identity, row["current_crop_revision"], track.best)
+                self._publish_crop(connection, identity, row["current_crop_revision"], track.best, track.details.get("last_wall"))
 
     @staticmethod
-    def _publish_crop(connection, track_id, revision, crop):
+    def _publish_crop(connection, track_id, revision, crop, best_ts):
         if not crop.key:
             raise ValueError("Cannot publish a crop that has no durable media key.")
         if revision is not None:
@@ -61,18 +66,47 @@ class EvidenceStore:
                 return
         new_revision = (revision or 0) + 1
         connection.execute(
-            """INSERT INTO track_crop (track_id, revision, snapshot_key, area_pixels, media_offset_sec, height_px)
-               VALUES (%s, %s, %s, %s, %s, %s)""",
-            (track_id, new_revision, crop.key, crop.area_pixels, crop.offset_sec, crop.height_px),
+            """INSERT INTO track_crop (track_id, revision, snapshot_key, area_pixels, media_offset_sec, height_px,
+                                     snapshot_sha256, best_ts)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, to_timestamp(%s))""",
+            (track_id, new_revision, crop.key, crop.area_pixels, crop.offset_sec, crop.height_px,
+             sha256(crop.jpeg).hexdigest() if crop.jpeg is not None else None, best_ts),
         )
+        if crop.jpeg is not None:
+            connection.execute(
+                """INSERT INTO crop_publication (track_id, revision, jpeg) VALUES (%s, %s, %s)
+                   ON CONFLICT (track_id) DO UPDATE SET revision = EXCLUDED.revision, jpeg = EXCLUDED.jpeg""",
+                (track_id, new_revision, crop.jpeg),
+            )
         connection.execute(
             "UPDATE track SET current_crop_revision = %s WHERE id = %s", (new_revision, track_id)
         )
 
     @staticmethod
+    def flush_crops(connection, media):
+        # The single worker owns publication. Rollback or a crash leaves bytes for replay.
+        while True:
+            with connection.transaction():
+                rows = connection.execute(
+                    """SELECT p.track_id, p.revision, p.jpeg, t.tracking_run_id, t.track_key,
+                              t.current_crop_revision, c.snapshot_sha256
+                       FROM crop_publication p JOIN track t ON t.id = p.track_id
+                       JOIN track_crop c USING (track_id, revision)
+                       ORDER BY p.track_id LIMIT 32 FOR UPDATE OF p, t"""
+                ).fetchall()
+                for row in rows:
+                    if row["revision"] == row["current_crop_revision"]:
+                        if sha256(row["jpeg"]).hexdigest() != row["snapshot_sha256"]:
+                            raise OSError("Invalid staged crop.")
+                        media.publish_crop(row["tracking_run_id"], row["track_key"], row["jpeg"])
+                    connection.execute("DELETE FROM crop_publication WHERE track_id = %s", (row["track_id"],))
+                if len(rows) < 32:
+                    return
+
+    @staticmethod
     def pending(connection, job_id, limit):
         return connection.execute(
-            """SELECT t.id AS track_id, t.object_class, c.revision, c.snapshot_key
+            """SELECT t.id AS track_id, t.object_class, c.revision, c.snapshot_key, c.snapshot_sha256
                FROM track AS t JOIN import_job AS j ON j.id = t.tracking_run_id
                JOIN track_crop AS c ON c.track_id = t.id AND c.revision = t.current_crop_revision
                LEFT JOIN identity_outcome AS outcome
@@ -182,11 +216,29 @@ class Database:
                 raise RuntimeError("Another recording worker already owns this library.")
             yield connection
 
+    @staticmethod
+    def recover(connection):
+        # Only run after acquiring the exclusive runtime lock.
+        connection.execute("""UPDATE import_job SET state='queued', updated_at=now()
+                              WHERE state='indexing' AND NOT recording_indexed""")
+
+    def retry(self, job_id):
+        with self.connect() as connection:
+            return connection.execute(
+                """UPDATE import_job SET state=CASE WHEN recording_indexed THEN 'embedding' ELSE 'queued' END,
+                          claim_generation=claim_generation+1, failure_code=NULL, failure_message=NULL, updated_at=now()
+                   WHERE id=%s AND state IN ('incomplete','stopped')
+                   RETURNING id AS job_id, state""", (job_id,),
+            ).fetchone()
+
     def register(self, recording, job_id, pipeline_identity, models=None):
+        span = file_span(recording["source_key"]) or file_span(recording.get("filename") or "")
+        recording = {**recording, "capture_start": span[0] if span else None}
         with self.connect() as connection, connection.transaction():
             connection.execute(
-                """INSERT INTO recording (id, source_key, storage_key, content_identity, recorded_start, duration_sec)
-                   VALUES (%(id)s, %(source_key)s, %(storage_key)s, %(content_identity)s, %(recorded_start)s, %(duration_sec)s)""",
+                """INSERT INTO recording (id, source_key, storage_key, content_identity, recorded_start, duration_sec, capture_start)
+                   VALUES (%(id)s, %(source_key)s, %(storage_key)s, %(content_identity)s, %(recorded_start)s,
+                           %(duration_sec)s, %(capture_start)s)""",
                 recording,
             )
             connection.execute(
@@ -232,9 +284,11 @@ class Database:
                 raise ClaimLost("The checkpoint boundary is not contiguous.")
             self.evidence.publish(connection, job, tracks)
             connection.execute(
-                """INSERT INTO clip_window (recording_id, job_id, window_sequence, start_sec, end_sec, detection_metadata)
-                   VALUES (%s, %s, %s, %s, %s, %s)""",
-                (job["recording_id"], job["id"], window.sequence, window.start, window.end, Jsonb(window.metadata)),
+                """INSERT INTO clip_window (recording_id, job_id, window_sequence, start_sec, end_sec, detection_metadata,
+                                          wall_ts, scene_model, scene_vector)
+                   VALUES (%s, %s, %s, %s, %s, %s, now(), %s, %s::halfvec)""",
+                (job["recording_id"], job["id"], window.sequence, window.start, window.end, Jsonb(window.metadata),
+                 window.scene_model, json.dumps(window.scene_vector, allow_nan=False) if window.scene_vector else None),
             )
             connection.execute(
                 """INSERT INTO recording_checkpoint (job_id, sequence, offset_sec, state)

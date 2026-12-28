@@ -2,7 +2,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const localNames = new Set(["127.0.0.1", "localhost", "[::1]"]);
-const mediaPath = /^(?:references\/[a-f0-9-]{36}\/preview|matches\/[a-f0-9-]{36}\/(?:snapshot|excerpt))$/i;
+const mediaPath = /^(?:references\/[a-f0-9-]{36}(?:\/preview)?|matches\/[a-z0-9_-]{38}==\/(?:snapshot|excerpt))$/i;
 const jobPath = /^imports\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function failed(status, code, message) {
@@ -28,8 +28,9 @@ async function proxy(request, { params }) {
   const { route = [] } = await params;
   const path = route.join("/");
   const allowed = request.method === "GET"
-    ? path === "capabilities" || path === "imports" || jobPath.test(path) || mediaPath.test(path)
-    : request.method === "POST" && ["imports", "references", "search"].includes(path);
+    ? path === "stream-groups" || path === "capabilities" || path === "imports" || jobPath.test(path) || mediaPath.test(path)
+    : request.method === "POST" && (["imports", "references", "search", "stream-groups"].includes(path)
+      || (path.endsWith("/retry") && jobPath.test(path.slice(0, -6))));
   if (!allowed) return failed(404, "not_found", "The local route was not found.");
   const port = process.env.REID_API_PORT ?? "8080";
   if (!/^[0-9]{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
@@ -38,7 +39,7 @@ async function proxy(request, { params }) {
   const upstream = new URL("/v1/" + path, "http://127.0.0.1:" + port);
   upstream.search = new URL(request.url).search;
   const headers = new Headers();
-  for (const name of ["content-type", "content-length"]) {
+  for (const name of ["content-type", "content-length", "range", "if-range"]) {
     const value = request.headers.get(name);
     if (value !== null) headers.set(name, value);
   }
@@ -47,10 +48,11 @@ async function proxy(request, { params }) {
       method: request.method, headers, body: request.body, duplex: "half", signal: request.signal,
       redirect: "error", cache: "no-store",
     });
-    return new Response(result.body, {
-      status: result.status,
-      headers: { "content-type": result.headers.get("content-type") ?? "application/json", "cache-control": "no-store" },
-    });
+    const responseHeaders = new Headers({ "cache-control": "no-store" });
+    for (const name of ["content-type", "content-range", "accept-ranges", "etag", "last-modified"]) {
+      if (result.headers.has(name)) responseHeaders.set(name, result.headers.get(name));
+    }
+    return new Response(result.body, { status: result.status, headers: responseHeaders });
   } catch {
     return failed(503, "index_unavailable", "The local import API is unavailable.");
   }
