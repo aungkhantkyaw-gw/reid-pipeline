@@ -24,7 +24,27 @@ Check services with `docker compose -f compose.local.yaml ps`. Stop them with `d
 
 ### Remote CUDA workstation
 
-Use the host PostgreSQL server and its own credentials on the remote machine. Skip the Docker setup there. Point the API and tests at separate host databases on `127.0.0.1:5432` with the `vector` extension installed in `public` and support for `halfvec(2048)`. The Docker URLs above apply only on the local workstation.
+Use host PostgreSQL on `127.0.0.1:5432` with the `vector` extension in `public` and support for `halfvec(2048)`. The Windows launcher uses only `reid_pipeline`. Starting the application requires no test database or Docker services.
+
+After the Python setup below, place the detector manifest at `data\detector-manifest.json` and the FastReID manifest at `data\dlp02-models\reid-manifest.json` beside its models. The role `semantic_va` needs `CREATE` on the database because startup runs `CREATE SCHEMA IF NOT EXISTS` even when the schema already exists. If needed, run `GRANT CREATE ON DATABASE reid_pipeline TO semantic_va;` once as the database owner.
+
+From PowerShell in the project root, run the backend with one command. Replace `PASSWORD` with the URL-encoded PostgreSQL password. A password in a command can appear in shell history and process listings.
+
+```powershell
+.\.venv\Scripts\python.exe -m src.main --mode both --dsn "postgresql://semantic_va:PASSWORD@127.0.0.1:5432/reid_pipeline"
+```
+
+`--mode both` is the default and serves recording ingestion and ReID search together. The frontend runs separately. The same flags work with `-m reid_pipeline.api`. An explicit `--dsn` takes precedence over `REID_DATABASE_URL`. The two manifest defaults follow `REID_MEDIA_ROOT` (default `data`).
+
+For a password prompt without a password in the command, use the optional Windows launcher.
+
+```powershell
+.\start-backend.cmd
+```
+
+Enter the PostgreSQL password when prompted. Choose `y` to save an encrypted credential for this Windows user on this machine in `%LOCALAPPDATA%\reid-pipeline\semantic_va-5432.xml`. Press Enter to use the password for this run only. To replace a saved password, run `.\start-backend.cmd --reset-password` and choose `y`. An existing `REID_DATABASE_URL` or `PGPASSWORD` bypasses the prompt and saved credential. Existing manifest environment variables override the default paths.
+
+Check [capabilities](http://127.0.0.1:8080/v1/capabilities) for `import.available` and `reid.available` before importing. Start the frontend separately as shown below.
 
 ## Run locally
 

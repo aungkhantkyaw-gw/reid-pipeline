@@ -1,3 +1,4 @@
+import argparse
 from contextlib import asynccontextmanager
 from datetime import datetime
 from ipaddress import ip_address
@@ -158,8 +159,16 @@ def create_app(ingestion: IngestionService) -> FastAPI:
     return app
 
 
-def main():
-    settings = Settings.from_env()
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Run the local recording ingestion and ReID search API.")
+    parser.add_argument("--mode", choices=("both",), default="both",
+                        help="Serve ingestion and ReID search together (the only supported mode).")
+    parser.add_argument("--dsn", help="PostgreSQL connection string. Overrides REID_DATABASE_URL.")
+    args = parser.parse_args(argv)
+    try:
+        settings = Settings.from_env(dsn=args.dsn)
+    except ValueError as exc:
+        parser.error(str(exc))
     uvicorn.run(
         create_app(build_service(settings)), host="127.0.0.1", port=settings.api_port,
         proxy_headers=False, workers=1,

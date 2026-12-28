@@ -31,15 +31,20 @@ class Settings:
             raise ValueError("Local service ports must be between 1 and 65535.")
 
     @classmethod
-    def from_env(cls):
-        manifest = os.environ.get("REID_DETECTOR_MANIFEST")
-        reid_manifest = os.environ.get("REID_MODEL_MANIFEST")
+    def from_env(cls, *, dsn: str | None = None):
+        if dsn is None:
+            dsn = os.environ.get("REID_DATABASE_URL", "")
+        if not dsn.strip():
+            raise ValueError("Provide a non-empty --dsn or set REID_DATABASE_URL.")
+        media_root = Path(os.environ.get("REID_MEDIA_ROOT", "data"))
+        manifest = os.environ.get("REID_DETECTOR_MANIFEST") or media_root / "detector-manifest.json"
+        reid_manifest = os.environ.get("REID_MODEL_MANIFEST") or media_root / "dlp02-models" / "reid-manifest.json"
         return cls(
-            dsn=os.environ["REID_DATABASE_URL"],
+            dsn=dsn,
             zones_path=Path(os.environ.get("REID_ZONES_PATH", "zones.yaml")),
-            media_root=Path(os.environ.get("REID_MEDIA_ROOT", "data")),
-            detector_manifest=Path(manifest) if manifest else None,
-            reid_manifest=Path(reid_manifest) if reid_manifest else None,
+            media_root=media_root,
+            detector_manifest=Path(manifest),
+            reid_manifest=Path(reid_manifest),
             gpu=int(os.environ.get("REID_CUDA_DEVICE", "0")),
             max_upload_bytes=int(os.environ.get("REID_MAX_UPLOAD_BYTES", str(10 * 1024**3))),
             sample_fps=float(os.environ.get("REID_DETECTION_FPS", "2")),
