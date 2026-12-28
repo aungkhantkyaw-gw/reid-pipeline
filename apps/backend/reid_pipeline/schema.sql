@@ -25,8 +25,7 @@ CREATE TABLE IF NOT EXISTS import_job (
 );
 
 ALTER TABLE import_job
-    ADD COLUMN IF NOT EXISTS active_reid_models jsonb,
-    ADD COLUMN IF NOT EXISTS scene_indexed boolean NOT NULL DEFAULT false;
+    ADD COLUMN IF NOT EXISTS active_reid_models jsonb;
 
 CREATE INDEX IF NOT EXISTS import_job_queue ON import_job (created_at, id) WHERE state = 'queued';
 
@@ -67,6 +66,11 @@ CREATE TABLE IF NOT EXISTS track_crop (
     media_offset_sec double precision NOT NULL CHECK (media_offset_sec >= 0 AND media_offset_sec < 'Infinity'),
     PRIMARY KEY (track_id, revision)
 );
+
+-- Existing area-only rows stay readable. Their rounded source heights
+-- cannot be inferred from JPEG dimensions after coordinate truncation.
+ALTER TABLE track_crop ADD COLUMN IF NOT EXISTS height_px integer CHECK (height_px > 0);
+ALTER TABLE track ADD COLUMN IF NOT EXISTS details jsonb;
 
 DO $$
 BEGIN

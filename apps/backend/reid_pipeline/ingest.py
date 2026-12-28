@@ -1,7 +1,8 @@
 from contextlib import closing
+from concurrent.futures import Future, TimeoutError
 from datetime import datetime
 import logging
-import math
+from queue import Empty, Full, Queue
 from threading import Event, Thread
 from uuid import uuid4
 
@@ -14,6 +15,7 @@ from .detector import TorchDetector, sha256_file
 from .identity_work import IdentityIndexer
 from .media import InvalidMedia, MediaStore
 from .reid import ReidEncoder
+from .tracking import evidence, load_zones
 from .video import CapabilityError, Nvdec, VideoError, load_cuda, probe_video
 
 
@@ -31,18 +33,21 @@ class Indexer:
         self.media = media
         self.decoder = decoder
         self.detector = detector
+        self.zones = load_zones(settings.zones_path)
 
     def identity(self):
         return {
-            "decoder": "nvdec-rgbp-display-pts-v1",
-            "tracker": "class-iou-two-pass-v1",
+            "decoder": "frame-pts-v1",
+            "zones": {source: [[z.name, [list(point) for point in z.polygon]] for z in zones]
+                      for source, zones in self.zones.items()},
+            "tracker": "semantic-va-bytetrack-height-v2",
             "detector": self.detector.identity,
             "sample_fps": self.settings.sample_fps,
             "window_sec": self.settings.window_sec,
             "stride_sec": self.settings.stride_sec,
         }
 
-    def index(self, connection, job, stop):
+    def index(self, connection, job, stop, service_query=None):
         if job["pipeline_identity"] != self.identity():
             raise VideoError("The recording belongs to a different pipeline configuration.")
         path = self.media.resolve(job["storage_key"])
@@ -52,59 +57,49 @@ class Indexer:
         dirty = {}
         last_committed_sample = checkpoint.sample_ordinal
         fps = self.settings.sample_fps
+        zones = self.zones.get(job["source_key"], ())
         with closing(resume_frames(self.decoder, path, checkpoint)) as frames:
             for frame in frames:
                 self._check_stop(stop)
-                if frame.offset_sec + 1e-8 < checkpoint.next_sample / fps:
-                    continue
-                while frame.offset_sec >= checkpoint.window_start + self.settings.window_sec:
-                    if not checkpoint.samples:
-                        away = frame.offset_sec - (checkpoint.window_start + self.settings.window_sec)
-                        checkpoint.window_start += (math.floor(away / self.settings.stride_sec) + 1) * self.settings.stride_sec
-                        break
-                    self.commit_window(connection, job, checkpoint, dirty, checkpoint.window_start + self.settings.window_sec, stop)
+                if service_query:
+                    service_query()
+                # Submit the detector sample before the frame closes its window.
+                if checkpoint.wants_detection(frame.offset_sec, fps):
+                    observations = self.detector.detect(frame.rgb)
+                    tracked = checkpoint.tracker.update_frame(observations, frame, zones)
+                    dirty.update((d.track_id, d.track) for d in tracked if d.confirmed)
+                    checkpoint.accept_sample(frame, tracked)
+                if checkpoint.push_frame(frame, self.settings.window_sec, self.settings.stride_sec):
+                    self.commit_window(connection, job, checkpoint, dirty, frame.offset_sec, stop)
                     last_committed_sample = checkpoint.sample_ordinal
-                observations = self.detector.detect(frame.rgb)
-                seen = checkpoint.tracker.update(observations, frame)
-                dirty.update((track.key, track) for track in seen)
-                checkpoint.accept_sample(frame, fps, seen)
         self._check_stop(stop)
         if not checkpoint.sample_ordinal:
             raise VideoError("The recording returned no usable detection samples.")
         if checkpoint.sample_ordinal > last_committed_sample:
-            end = min(checkpoint.window_start + self.settings.window_sec, checkpoint.offset + 1 / fps)
+            # Preserve short recordings and confirmed tracks in the unfinished tail.
+            end = max(checkpoint.offset, checkpoint.window_start + 1 / fps)
             self.commit_window(connection, job, checkpoint, dirty, end, stop)
         self.database.finish_index(connection, job)
 
     def commit_window(self, connection, job, checkpoint, dirty, end, stop):
         self._check_stop(stop)
-        observed = {key: track for key, track in dirty.items() if track.confirmed}
-        evidence = {**checkpoint.tracker.active, **observed}
-        for track in evidence.values():
-            if track.best is not None and track.best.jpeg is not None:
-                track.best.key = self.media.publish_crop(track_identity(job["id"], track.key), track.best.jpeg)
-                track.best.jpeg = None
-        confirmed = {key: track.label for key, track in evidence.items() if track.confirmed}
-        labels = {}
-        samples = []
-        for sample in checkpoint.samples:
-            known = {**sample.get("confirmed", {}), **{
-                str(key): confirmed[key] for key in sample["tracks"] if key in confirmed
-            }}
-            samples.append({**sample, "confirmed": known})
-            for key, label in known.items():
-                labels.setdefault(label, set()).add(key)
-        window = Window(checkpoint.sequence + 1, checkpoint.window_start, end, {
-            "sample_count": len(samples),
-            "frames": samples,
-            "confirmed_tracks_by_class": {label: len(keys) for label, keys in labels.items()},
-        })
-        checkpoint.samples = samples
-        checkpoint.advance_window(self.settings.stride_sec)
+        observed = []
+        for track in dirty.values():
+            row = evidence(track)
+            if row.best is not None:
+                row.best.key = self.media.publish_crop(track_identity(job["id"], row.key), row.best.jpeg)
+                row.best.jpeg = None
+            observed.append(row)
+        confirmed = {t.track_id: t for t in checkpoint.tracker.tracks()}
+        confirmed.update(dirty)
+        metadata = checkpoint.aggregate(confirmed, end)
+        metadata.update(detect_fps=self.settings.sample_fps, detector=self.detector.identity)
+        checkpoint.sequence += 1
+        window = Window(checkpoint.sequence, checkpoint.window_start, end, metadata)
         self._check_stop(stop)
-        self.database.save_window(
-            connection, job, window, list(observed.values()), checkpoint.serialize(),
-        )
+        self.database.save_window(connection, job, window, observed, checkpoint.serialize())
+        for track in dirty.values():
+            track.best_crop = None
         dirty.clear()
 
     @staticmethod
@@ -122,6 +117,7 @@ class RecordingWorker:
         self.stop = Event()
         self.wake = Event()
         self.started = Event()
+        self.queries = Queue(maxsize=1)
         self.status = {"available": False, "code": "starting", "message": "Recording worker is starting."}
         self.thread = Thread(target=self.run, name="recording-worker", daemon=True)
 
@@ -133,6 +129,32 @@ class RecordingWorker:
         self.wake.set()
         self.thread.join(timeout=15)
 
+    def query(self, action):
+        """Serialize reference detection and embedding with the import CUDA work."""
+        self.require_ready()
+        future = Future()
+        try:
+            self.queries.put_nowait((future, action))
+            self.wake.set()
+            return future.result(timeout=30)
+        except (Full, TimeoutError) as exc:
+            future.cancel()
+            raise CapabilityError("worker_busy", "The GPU worker is busy. Try again shortly.") from exc
+
+    def service_query(self):
+        try:
+            future, action = self.queries.get_nowait()
+        except Empty:
+            return
+        try:
+            if future.set_running_or_notify_cancel():
+                self.require_ready()
+                future.set_result(action())
+        except Exception as exc:
+            future.set_exception(exc)
+        finally:
+            self.queries.task_done()
+
     def run(self):
         try:
             self.configure()
@@ -142,6 +164,7 @@ class RecordingWorker:
                 self.started.set()
                 while not self.stop.is_set():
                     self.wake.clear()
+                    self.service_query()
                     if self.identity and self.reid_status()["available"]:
                         indexed = self.database.next_identity_job(connection)
                         if indexed is not None:
@@ -163,11 +186,12 @@ class RecordingWorker:
         finally:
             if self.status["available"]:
                 self.status = {"available": False, "code": "worker_stopped", "message": "Recording worker is stopped."}
+            self.service_query()
             self.started.set()
 
     def process_claim(self, connection, job):
         try:
-            self.indexer.index(connection, job, self.stop)
+            self.indexer.index(connection, job, self.stop, self.service_query)
         except ClaimLost:
             log.info("Discarded a stale recording claim for job %s", job["id"])
         except Interrupted as exc:
@@ -190,7 +214,7 @@ class RecordingWorker:
                 )
                 return
             while not self.stop.is_set() and self.identity.embed_batch(connection, job, self.stop):
-                pass
+                self.service_query()
             if not self.stop.is_set():
                 self.database.finalize(connection, job)
         except (OSError, RuntimeError, psycopg.Error):

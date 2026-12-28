@@ -36,11 +36,12 @@ class EvidenceStore:
         for track in tracks:
             identity = track_identity(job["id"], track.key)
             row = connection.execute(
-                """INSERT INTO track (id, recording_id, tracking_run_id, track_key, object_class, first_sec, last_sec)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s)
-                   ON CONFLICT (id) DO UPDATE SET last_sec = EXCLUDED.last_sec
+                """INSERT INTO track (id, recording_id, tracking_run_id, track_key, object_class, first_sec, last_sec, details)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                   ON CONFLICT (id) DO UPDATE SET last_sec = EXCLUDED.last_sec, details = EXCLUDED.details
                    RETURNING current_crop_revision""",
-                (identity, job["recording_id"], job["id"], track.key, track.label, track.first_sec, track.last_sec),
+                (identity, job["recording_id"], job["id"], track.key, track.label, track.first_sec, track.last_sec,
+                 Jsonb(track.details)),
             ).fetchone()
             if track.best is not None:
                 self._publish_crop(connection, identity, row["current_crop_revision"], track.best)
@@ -51,16 +52,18 @@ class EvidenceStore:
             raise ValueError("Cannot publish a crop that has no durable media key.")
         if revision is not None:
             current = connection.execute(
-                "SELECT area_pixels FROM track_crop WHERE track_id = %s AND revision = %s",
+                "SELECT height_px FROM track_crop WHERE track_id = %s AND revision = %s",
                 (track_id, revision),
             ).fetchone()
-            if current["area_pixels"] >= crop.area_pixels:
+            if current["height_px"] is None:
+                raise ClaimLost("An area-only crop belongs to an earlier tracking pipeline.")
+            if current["height_px"] >= crop.height_px:
                 return
         new_revision = (revision or 0) + 1
         connection.execute(
-            """INSERT INTO track_crop (track_id, revision, snapshot_key, area_pixels, media_offset_sec)
-               VALUES (%s, %s, %s, %s, %s)""",
-            (track_id, new_revision, crop.key, crop.area_pixels, crop.offset_sec),
+            """INSERT INTO track_crop (track_id, revision, snapshot_key, area_pixels, media_offset_sec, height_px)
+               VALUES (%s, %s, %s, %s, %s, %s)""",
+            (track_id, new_revision, crop.key, crop.area_pixels, crop.offset_sec, crop.height_px),
         )
         connection.execute(
             "UPDATE track SET current_crop_revision = %s WHERE id = %s", (new_revision, track_id)
@@ -193,7 +196,7 @@ class Database:
                      failure_code = null, failure_message = null
                  FROM queued WHERE job.id = queued.id RETURNING job.*
                )
-               SELECT c.*, r.storage_key, r.content_identity, r.recorded_start, r.duration_sec, cp.state AS checkpoint
+               SELECT c.*, r.source_key, r.storage_key, r.content_identity, r.recorded_start, r.duration_sec, cp.state AS checkpoint
                FROM claimed AS c JOIN recording AS r ON r.id = c.recording_id
                LEFT JOIN recording_checkpoint AS cp ON cp.job_id = c.id"""
         ).fetchone()
@@ -258,18 +261,30 @@ class Database:
 
     @staticmethod
     def activate_identity_models(connection, job, identities):
-        result = connection.execute(
-            """UPDATE import_job SET active_reid_models = %s
-               WHERE id = %s AND claim_generation = %s AND state = 'embedding' AND recording_indexed
-                 AND (active_reid_models IS NULL OR active_reid_models = %s)""",
-            (Jsonb(identities), job["id"], job["claim_generation"], Jsonb(identities)),
-        )
-        return result.rowcount == 1
+        with connection.transaction():
+            result = connection.execute(
+                """UPDATE import_job SET active_reid_models = %s
+                   WHERE id = %s AND claim_generation = %s AND state = 'embedding' AND recording_indexed
+                     AND (active_reid_models IS NULL OR active_reid_models = %s)""",
+                (Jsonb(identities), job["id"], job["claim_generation"], Jsonb(identities)),
+            )
+            if result.rowcount != 1:
+                return False
+            # Retry once on entry to post-index work, never inside the batch loop.
+            connection.execute(
+                """UPDATE identity_outcome o SET state = 'pending', failure_code = NULL
+                   FROM track t JOIN import_job j ON j.id = t.tracking_run_id
+                   WHERE j.id = %s AND o.track_id = t.id AND o.crop_revision = t.current_crop_revision
+                     AND o.model_identity = (j.active_reid_models ->> t.object_class)
+                     AND o.state = 'failed'""",
+                (job["id"],),
+            )
+            return True
 
     def finalize(self, connection, job):
         with connection.transaction():
             receipt = connection.execute(
-                """SELECT recording_indexed, scene_indexed, active_reid_models FROM import_job
+                """SELECT recording_indexed, active_reid_models FROM import_job
                    WHERE id = %s AND claim_generation = %s AND state = 'embedding' FOR UPDATE""",
                 (job["id"], job["claim_generation"]),
             ).fetchone()
@@ -285,8 +300,6 @@ class Database:
                 issue = ("identity_failed", "One or more current crops could not be embedded.")
             elif totals["pending"]:
                 issue = ("identity_pending", "Current crops still need identity outcomes.")
-            elif not receipt["scene_indexed"]:
-                issue = ("scene_pending", "Scene indexing has not finished.")
             else:
                 issue = None
             connection.execute(

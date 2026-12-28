@@ -1,0 +1,13 @@
+{
+  "Servers": {
+    "1": {
+      "Name": "ReID local",
+      "Group": "Servers",
+      "Host": "db",
+      "Port": 5432,
+      "MaintenanceDB": "reid_pipeline",
+      "Username": "reid_app",
+      "SSLMode": "prefer"
+    }
+  }
+}

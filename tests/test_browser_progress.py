@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timezone
 import os
 from pathlib import Path
@@ -14,9 +15,7 @@ import uvicorn
 from psycopg.types.json import Jsonb
 
 from reid_pipeline.api import create_app
-from reid_pipeline.config import Settings
-from reid_pipeline.ingest import Indexer, IngestionService, RecordingWorker
-from reid_pipeline.media import MediaStore
+from test_search import photo, search_service
 
 
 def completed_fixture(database):
@@ -64,7 +63,7 @@ def wait_http(url, is_running, timeout=30):
 
 
 @pytest.mark.integration
-def test_TC9_browser_and_http_read_the_same_durable_receipt(database, tmp_path):
+def test_TC9_browser_and_http_read_the_same_durable_receipt(database, tmp_path, recording):
     web = Path(__file__).resolve().parents[1] / "apps" / "web"
     next_cli = web / "node_modules" / "next" / "dist" / "bin" / "next"
     node = shutil.which("node")
@@ -74,17 +73,24 @@ def test_TC9_browser_and_http_read_the_same_durable_receipt(database, tmp_path):
     if not (web / ".next" / "BUILD_ID").is_file():
         pytest.skip("Run the frontend production build before the browser integration test.")
 
+    # Terminating a version-manager shim on Windows can leave Next listening.
+    # Own the actual Node process so the finally block closes its socket and log.
+    node = subprocess.check_output(
+        [node, "-p", "process.execPath"], cwd=web, text=True, timeout=15,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    ).strip()
     job_id = completed_fixture(database)
     with socket.socket() as backend_socket, socket.socket() as web_socket:
         backend_socket.bind(("127.0.0.1", 0))
         web_socket.bind(("127.0.0.1", 0))
         api_port, web_port = backend_socket.getsockname()[1], web_socket.getsockname()[1]
         web_socket.close()
-        settings = Settings("unused-by-injected-database", tmp_path, api_port=api_port, web_port=web_port)
-        media = MediaStore(settings.media_root)
-        worker = RecordingWorker(database, Indexer(settings, database, media, None, None), lambda: None)
+        ingestion = search_service(database, tmp_path)
+        ingestion.settings = replace(ingestion.settings, api_port=api_port, web_port=web_port)
+        reference = tmp_path / "query.png"
+        reference.write_bytes(photo())
         backend = uvicorn.Server(uvicorn.Config(
-            create_app(IngestionService(settings, database, media, worker)), log_level="warning", proxy_headers=False,
+            create_app(ingestion), log_level="warning", proxy_headers=False,
         ))
         backend_thread = Thread(target=backend.run, kwargs={"sockets": [backend_socket]}, daemon=True)
         backend_thread.start()
@@ -92,6 +98,7 @@ def test_TC9_browser_and_http_read_the_same_durable_receipt(database, tmp_path):
         environment = {
             **os.environ, "NEXT_TELEMETRY_DISABLED": "1", "REID_API_PORT": str(api_port),
             "REID_TEST_JOB_ID": str(job_id), "REID_TEST_API_URL": api_url, "REID_TEST_BROWSER_URL": web_url,
+            "REID_TEST_PHOTO": str(reference.resolve()), "REID_TEST_VIDEO": str(recording.resolve()),
         }
         try:
             wait_http(api_url + "/v1/capabilities", backend_thread.is_alive)

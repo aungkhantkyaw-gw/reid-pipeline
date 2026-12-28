@@ -27,3 +27,33 @@ test("TC9 displays the real standalone HTTP job receipt in a browser", async () 
     await browser.close();
   }
 });
+
+test("Import a file and open the selected object's ReID match", async () => {
+  const browser = await chromium.launch({ executablePath: process.env.REID_TEST_BROWSER, headless: true });
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(12000);
+    await page.goto(process.env.REID_TEST_BROWSER_URL);
+    await page.getByText("Recording worker ready").waitFor();
+    await page.getByLabel("Recording file").setInputFiles(process.env.REID_TEST_VIDEO);
+    await page.getByLabel("Source identifier").fill("Browser camera");
+    await page.getByRole("button", { name: "Start import" }).click();
+    await page.getByText("Accepted job", { exact: false }).waitFor();
+    await page.getByRole("heading", { name: "Browser camera" }).waitFor();
+    await page.locator(".state[data-state=complete]").waitFor();
+    await page.getByRole("link", { name: "Search" }).click();
+    await page.waitForLoadState("networkidle");
+    await page.getByLabel("Photo · JPEG or PNG").setInputFiles(process.env.REID_TEST_PHOTO);
+    const find = page.getByRole("button", { name: "Find matches" });
+    await page.getByRole("button", { name: "Select bus 2" }).waitFor();
+    assert.equal(await find.isEnabled(), false);
+    await page.getByRole("button", { name: "Select bus 2" }).click();
+    await find.click();
+    await page.getByText("Browser camera · bus").click();
+    await page.waitForFunction(() => document.querySelector("video")?.readyState >= 1);
+    assert.equal(await page.locator(".hit").count(), 1);
+    assert.equal(await page.locator(".hit img").evaluate(image => image.naturalWidth), 60);
+  } finally {
+    await browser.close();
+  }
+});

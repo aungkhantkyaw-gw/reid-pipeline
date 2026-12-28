@@ -33,6 +33,10 @@ class Rgb:
     def contiguous(self):
         return Rgb(np.ascontiguousarray(self.value))
 
+    def to(self, device):
+        assert device == "cpu"
+        return self
+
     def cpu(self):
         return self
 
@@ -111,7 +115,8 @@ def test_TC5_failed_detection_leaves_last_contiguous_receipt(database, tmp_path)
     media_file = tmp_path / "stable.input"
     media_file.write_bytes(b"fixture read by the scripted decoder")
     ingestion = service(
-        database, tmp_path, FiniteFrames(6), RecordedDetections({}, fail_on=4), lambda: None,
+        database, tmp_path, FiniteFrames(10), RecordedDetections({}, fail_on=9), lambda: None,
+        window_sec=3.5, stride_sec=3.0,
     )
     job_id = seed_job(ingestion, database, media_file)
     with database.own_runtime() as connection:
@@ -123,10 +128,10 @@ def test_TC5_failed_detection_leaves_last_contiguous_receipt(database, tmp_path)
         ).fetchall()
     assert job_status["state"] == "incomplete"
     assert job_status["failure"]["code"] == "recording_index_failed"
-    assert job_status["last_committed_offset"] == 1.0
+    assert job_status["last_committed_offset"] == 3.5
     assert len(windows) == 1
     assert windows[0]["window_sequence"] == 1
-    assert windows[0]["detection_metadata"]["sample_count"] == 3
+    assert windows[0]["detection_metadata"]["sample_count"] == 8
 
 
 @pytest.mark.integration
@@ -143,7 +148,7 @@ def test_TC6_retired_track_retains_largest_source_crop_and_offset(database, tmp_
         job = database.claim(connection)
         ingestion.worker.process_claim(connection, job)
         crops = connection.execute(
-            """SELECT c.snapshot_key, c.area_pixels, c.media_offset_sec, t.current_crop_revision
+            """SELECT c.snapshot_key, c.area_pixels, c.height_px, c.media_offset_sec, t.current_crop_revision
                FROM track AS t JOIN track_crop AS c ON t.id = c.track_id WHERE t.tracking_run_id = %s""",
             (job_id,),
         ).fetchall()
@@ -155,6 +160,7 @@ def test_TC6_retired_track_retains_largest_source_crop_and_offset(database, tmp_
     crop = crops[0]
     assert crop["current_crop_revision"] == 1
     assert crop["area_pixels"] == 90 * 60
+    assert crop["height_px"] == 60
     assert crop["media_offset_sec"] == 0.5
     with Image.open(ingestion.media.resolve(crop["snapshot_key"])) as image:
         assert image.size == (90, 60)

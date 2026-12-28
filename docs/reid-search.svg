@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="722" viewBox="0 0 1200 722" role="img" aria-labelledby="title desc">
+<title id="title">ReID Search architecture</title>
+<desc id="desc">Upload a photo. POST /v1/references. JPEG or PNG · orient to RGB. Detect candidates. Shared CUDA detector. Choose one supported box. Embed the selection. Same FastReID encoder. Reuse only a compatible vector. Filter current vectors. Family + model + revision. Source and inclusive time limits. Rank by cosine. pgvector distance · stable ties. Skip missing files · scan ≤ 500. Inspect the occurrence. Snapshot + MP4 excerpt. Recheck identity and cue time.</desc>
+<defs>
+<marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+<path d="M0 0L8 4L0 8Z" fill="#2e5fbc"/>
+</marker>
+</defs>
+<rect width="1200" height="722" fill="#f4f7fa"/>
+<g font-family="Segoe UI, Arial, sans-serif">
+<text x="50" y="46" fill="#2e5fbc" font-weight="700" font-size="17">LOCAL REID    /    02    /    SEARCH</text>
+<text x="50" y="100" fill="#142c46" font-weight="700" font-size="40">Find a person or vehicle</text>
+<text x="50" y="135" fill="#435773" font-weight="400" font-size="20">Read the current identity index and open the exact occurrence.</text>
+<rect x="914" y="61" width="236" height="46" rx="23" fill="#eaf1ff" stroke="none"/>
+<text x="939" y="90" fill="#2e5fbc" font-weight="700" font-size="19">READ   /   Similarity</text>
+<rect x="50" y="178" width="330" height="160" rx="15" fill="white" stroke="#cddae7"/>
+<rect x="70" y="196" width="47" height="27" rx="7" fill="#eaf1ff" stroke="none"/>
+<text x="83" y="216" fill="#2e5fbc" font-weight="700" font-size="17">01</text>
+<text x="70" y="256" fill="#142c46" font-weight="700" font-size="23">Upload a photo</text>
+<text x="70" y="288" fill="#435773" font-weight="400" font-size="18">POST /v1/references</text>
+<text x="70" y="314" fill="#435773" font-weight="400" font-size="18">JPEG or PNG · orient to RGB</text>
+<rect x="435" y="178" width="330" height="160" rx="15" fill="white" stroke="#cddae7"/>
+<rect x="455" y="196" width="47" height="27" rx="7" fill="#eaf1ff" stroke="none"/>
+<text x="468" y="216" fill="#2e5fbc" font-weight="700" font-size="17">02</text>
+<text x="455" y="256" fill="#142c46" font-weight="700" font-size="23">Detect candidates</text>
+<text x="455" y="288" fill="#435773" font-weight="400" font-size="18">Shared CUDA detector</text>
+<text x="455" y="314" fill="#435773" font-weight="400" font-size="18">Choose one supported box</text>
+<rect x="820" y="178" width="330" height="160" rx="15" fill="white" stroke="#cddae7"/>
+<rect x="840" y="196" width="47" height="27" rx="7" fill="#eaf1ff" stroke="none"/>
+<text x="853" y="216" fill="#2e5fbc" font-weight="700" font-size="17">03</text>
+<text x="840" y="256" fill="#142c46" font-weight="700" font-size="23">Embed the selection</text>
+<text x="840" y="288" fill="#435773" font-weight="400" font-size="18">Same FastReID encoder</text>
+<text x="840" y="314" fill="#435773" font-weight="400" font-size="18">Reuse only a compatible vector</text>
+<rect x="820" y="394" width="330" height="160" rx="15" fill="white" stroke="#cddae7"/>
+<rect x="840" y="412" width="47" height="27" rx="7" fill="#eaf1ff" stroke="none"/>
+<text x="853" y="432" fill="#2e5fbc" font-weight="700" font-size="17">04</text>
+<text x="840" y="472" fill="#142c46" font-weight="700" font-size="23">Filter current vectors</text>
+<text x="840" y="504" fill="#435773" font-weight="400" font-size="18">Family + model + revision</text>
+<text x="840" y="530" fill="#435773" font-weight="400" font-size="18">Source and inclusive time limits</text>
+<rect x="435" y="394" width="330" height="160" rx="15" fill="white" stroke="#cddae7"/>
+<rect x="455" y="412" width="47" height="27" rx="7" fill="#eaf1ff" stroke="none"/>
+<text x="468" y="432" fill="#2e5fbc" font-weight="700" font-size="17">05</text>
+<text x="455" y="472" fill="#142c46" font-weight="700" font-size="23">Rank by cosine</text>
+<text x="455" y="504" fill="#435773" font-weight="400" font-size="18">pgvector distance · stable ties</text>
+<text x="455" y="530" fill="#435773" font-weight="400" font-size="18">Skip missing files · scan ≤ 500</text>
+<rect x="50" y="394" width="330" height="160" rx="15" fill="white" stroke="#cddae7"/>
+<rect x="70" y="412" width="47" height="27" rx="7" fill="#eaf1ff" stroke="none"/>
+<text x="83" y="432" fill="#2e5fbc" font-weight="700" font-size="17">06</text>
+<text x="70" y="472" fill="#142c46" font-weight="700" font-size="23">Inspect the occurrence</text>
+<text x="70" y="504" fill="#435773" font-weight="400" font-size="18">Snapshot + MP4 excerpt</text>
+<text x="70" y="530" fill="#435773" font-weight="400" font-size="18">Recheck identity and cue time</text>
+<path d="M386 258h41" stroke="#2e5fbc" stroke-width="3" fill="none" marker-end="url(#a)"/>
+<path d="M771 258h41" stroke="#2e5fbc" stroke-width="3" fill="none" marker-end="url(#a)"/>
+<path d="M985 344v42" stroke="#2e5fbc" stroke-width="3" fill="none" marker-end="url(#a)"/>
+<path d="M814 474h-41" stroke="#2e5fbc" stroke-width="3" fill="none" marker-end="url(#a)"/>
+<path d="M429 474h-41" stroke="#2e5fbc" stroke-width="3" fill="none" marker-end="url(#a)"/>
+<rect x="50" y="594" width="1100" height="96" rx="14" fill="#142c46" stroke="none"/>
+<text x="76" y="631" fill="#9ce5da" font-weight="700" font-size="16">SHARED CONTRACT</text>
+<text x="76" y="664" fill="white" font-weight="600" font-size="19">RGB bicubic resize</text>
+<text x="323" y="631" fill="#9ce5da" font-weight="700" font-size="16">PERSON   /   VEHICLE</text>
+<text x="323" y="664" fill="white" font-weight="600" font-size="19">384 × 128   /   256 × 256   (H × W)</text>
+<text x="706" y="631" fill="#9ce5da" font-weight="700" font-size="16">POSTGRESQL   /   PGVECTOR</text>
+<text x="706" y="664" fill="white" font-weight="600" font-size="18">track_crop  +  identity_outcome · halfvec(2048)</text></g></svg>

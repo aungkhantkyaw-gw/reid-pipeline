@@ -103,9 +103,7 @@ class ReidEncoder:
             module = self.torch.jit.load(str(path), map_location="cpu").to(self.device).eval()
             with self.torch.inference_mode():
                 sample = self.torch.full((1, 3, *size), 128.0, dtype=self.torch.float32, device=self.device)
-                output = module(sample)
-                if self._normalize(output, 1)[0] is None:
-                    raise ValueError("ReID artifact returned an invalid readiness vector")
+                self._normalize(module(sample), 1)
             models[family] = identity, module
         return models
 
@@ -122,7 +120,7 @@ class ReidEncoder:
         if len(inputs) > BATCH_SIZE:
             raise ValueError("ReID work must be submitted as a bounded batch")
         results = {}
-        batches = {}
+        batches = {"person": [], "vehicle": []}
         for item in inputs:
             model = self.model_for(item.label)
             if model == UNSUPPORTED:
@@ -130,28 +128,28 @@ class ReidEncoder:
             elif item.rgb.mode != "RGB" or min(item.rgb.size) <= 0:
                 results[item.key] = IdentityResult(item.key, model, "failed", failure="invalid_crop")
             else:
-                batches.setdefault(model.family, []).append(item)
+                batches[model.family].append(item)
 
         for family, batch in batches.items():
+            if not batch:
+                continue
             if stop.is_set():
                 break
             model, module = self.models[family]
             try:
-                pixels = prepare_inputs(batch, CONTRACTS[family][1])
+                pixels = self.torch.from_numpy(prepare_inputs(batch, CONTRACTS[family][1]))
+                pixels = pixels.pin_memory().to(self.device, non_blocking=True)
                 if stop.is_set():
                     break
                 with self.torch.inference_mode():
-                    output = module(self.torch.from_numpy(pixels).to(self.device))
+                    output = module(pixels)
                 vectors = self._normalize(output, len(batch))
             except (OSError, ValueError, RuntimeError):
                 results.update((item.key, IdentityResult(item.key, model, "failed", failure="reid_inference_failed"))
                                for item in batch)
                 continue
             for item, vector in zip(batch, vectors, strict=True):
-                results[item.key] = (
-                    IdentityResult(item.key, model, "succeeded", vector) if vector is not None
-                    else IdentityResult(item.key, model, "failed", failure="invalid_vector")
-                )
+                results[item.key] = IdentityResult(item.key, model, "succeeded", vector)
         return [results[item.key] for item in inputs if item.key in results]
 
     def _normalize(self, output, count):
@@ -159,8 +157,7 @@ class ReidEncoder:
         if (not isinstance(output, torch.Tensor) or output.shape != (count, DIMENSION)
                 or output.dtype != torch.float32):
             raise ValueError("Invalid ReID output shape or dtype")
-        norms = torch.linalg.vector_norm(output, dim=1)
-        valid = torch.isfinite(output).all(dim=1) & torch.isfinite(norms) & (norms > 0)
-        safe_norms = torch.where(valid, norms, 1)
-        normalized = (output / safe_norms[:, None]).detach().cpu().tolist()
-        return [vector if usable else None for usable, vector in zip(valid.cpu().tolist(), normalized, strict=True)]
+        norms = torch.linalg.vector_norm(output, dim=1, keepdim=True)
+        if not torch.isfinite(output).all() or not torch.isfinite(norms).all() or (norms <= 0).any():
+            raise ValueError("Invalid ReID output values")
+        return (output / norms).detach().cpu().tolist()

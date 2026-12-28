@@ -2,6 +2,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const localNames = new Set(["127.0.0.1", "localhost", "[::1]"]);
+const mediaPath = /^(?:references\/[a-f0-9-]{36}\/preview|matches\/[a-f0-9-]{36}\/(?:snapshot|excerpt))$/i;
 const jobPath = /^imports\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function failed(status, code, message) {
@@ -27,9 +28,9 @@ async function proxy(request, { params }) {
   const { route = [] } = await params;
   const path = route.join("/");
   const allowed = request.method === "GET"
-    ? path === "capabilities" || path === "imports" || jobPath.test(path)
-    : request.method === "POST" && path === "imports";
-  if (!allowed) return failed(404, "not_found", "The import route was not found.");
+    ? path === "capabilities" || path === "imports" || jobPath.test(path) || mediaPath.test(path)
+    : request.method === "POST" && ["imports", "references", "search"].includes(path);
+  if (!allowed) return failed(404, "not_found", "The local route was not found.");
   const port = process.env.REID_API_PORT ?? "8080";
   if (!/^[0-9]{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
     return failed(503, "index_unavailable", "The local import API port is invalid.");

@@ -50,11 +50,11 @@ def selected_crop(job, media, track_key, label, offset, size=(24, 16), color=(30
     stream = io.BytesIO()
     image.save(stream, "JPEG")
     key = media.publish_crop(track_identity(job["id"], track_key), stream.getvalue())
-    crop = Crop(size[0] * size[1], offset, key=key)
+    crop = Crop(size[0] * size[1], offset, size[1], key=key)
     return Track(track_key, label, (0.0, 0.0, 1.0, 1.0), 0.0, offset, best=crop)
 
 
-def indexed_job(database, connection, media, tracks, *, scene=False):
+def indexed_job(database, connection, media, tracks):
     recording_id, job_id = uuid4(), uuid4()
     database.register({
         "id": recording_id, "source_key": "test", "storage_key": f"recordings/{recording_id}.video",
@@ -64,13 +64,35 @@ def indexed_job(database, connection, media, tracks, *, scene=False):
     evidence = [selected_crop(job, media, *track) for track in tracks]
     database.save_window(connection, job, Window(1, 0, 24, {}), evidence, {"sequence": 1, "offset": 24})
     database.finish_index(connection, job)
-    if scene:
-        connection.execute("UPDATE import_job SET scene_indexed = true WHERE id = %s", (job_id,))
     return job, evidence
 
 
 def stored_vector(result):
     return json.loads(result["vector"])
+
+
+@pytest.mark.integration
+def test_reenter_embedding_only_retries_failed_current_crops(database, tmp_path):
+    media = MediaStore(tmp_path)
+    worker = IdentityIndexer(database, media, StoredCropEncoder())
+    with database.connect() as connection:
+        job, _ = indexed_job(database, connection, media, [(1, "person", 1), (2, "person", 2), (3, "person", 3)])
+        assert worker.prepare(connection, job)
+        for key in (1, 2):
+            failed = IdentityResult((track_identity(job["id"], key), 1), PERSON, "failed", failure="crop_unavailable")
+            assert database.evidence.save_outcome(connection, job, failed)
+        assert worker.embed_batch(connection, job, Event())
+        with connection.transaction():
+            database.evidence.publish(connection, job, [selected_crop(job, media, 2, "person", 4, (24, 20))])
+        assert worker.prepare(connection, job)
+        assert worker.embed_batch(connection, job, Event())
+        rows = connection.execute(
+            """SELECT track_key, crop_revision, state FROM identity_outcome o JOIN track t ON o.track_id = t.id
+               ORDER BY track_key, crop_revision"""
+        ).fetchall()
+        assert [(r["track_key"], r["crop_revision"], r["state"]) for r in rows] == [
+            (1, 1, "succeeded"), (2, 1, "failed"), (2, 2, "succeeded"), (3, 1, "succeeded"),
+        ]
 
 
 @pytest.mark.integration
@@ -97,7 +119,7 @@ def test_TC13_keep_an_import_incomplete_with_a_pending_crop(database, tmp_path):
     media = MediaStore(tmp_path)
     worker = IdentityIndexer(database, media, StoredCropEncoder())
     with database.connect() as connection:
-        job, _ = indexed_job(database, connection, media, [(key, "person", key) for key in range(1, 5)], scene=True)
+        job, _ = indexed_job(database, connection, media, [(key, "person", key) for key in range(1, 5)])
         assert worker.prepare(connection, job)
         for crop in database.evidence.pending(connection, job["id"], 3):
             result = IdentityResult((crop["track_id"], crop["revision"]), PERSON, "succeeded", VECTOR)
@@ -211,7 +233,7 @@ def test_TC16_finish_current_outcome_rows_and_skip_unsupported_crops(database, t
             (1, "person", 12, (14, 25), (14, 82, 134)),
             (2, "truck", 18, (38, 12), (123, 49, 34)),
             (3, "bicycle", 19),
-        ], scene=True)
+        ])
         runtime = RecordingWorker(database, None, lambda: None, worker)
         runtime.process_identity_claim(connection, database.next_identity_job(connection))
         for track in crops[:2]:

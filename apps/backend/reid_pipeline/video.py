@@ -1,6 +1,5 @@
 from dataclasses import dataclass
-from fractions import Fraction
-import math
+from threading import Event
 import os
 from pathlib import Path
 from typing import Any, Iterator
@@ -10,6 +9,7 @@ import numpy as np
 from av.bitstream import BitStreamFilterContext
 
 from .media import InvalidMedia
+from .recording_decode import recording_frames
 
 
 CODECS = {
@@ -112,10 +112,6 @@ class Nvdec:
                 time_base = stream.time_base
                 if not time_base or time_base <= 0:
                     raise VideoError("The recording has no reliable frame clock.")
-                origin = stream.start_time or 0
-                if seek_before is not None:
-                    preroll = max(0.0, seek_before - 1.0)
-                    container.seek(origin + int(preroll / time_base), stream=stream, backward=True)
                 codec = stream.codec_context.name
                 native_codec = CODECS.get(codec)
                 if native_codec is None:
@@ -126,40 +122,21 @@ class Nvdec:
                     usedevicememory=True,
                     outputColorType=self.native.OutputColorType.RGBP,
                 )
-                yield from self.display_frames(container, stream, decoder, time_base, origin)
+                yield from self.display_frames(container, stream, decoder, seek_before)
         except (av.FFmpegError, OSError, RuntimeError) as exc:
             if isinstance(exc, VideoError):
                 raise
             raise VideoError("The CUDA decoder could not read the recording.") from exc
 
-    def display_frames(self, container, stream, decoder, time_base: Fraction, origin: int):
-        previous = None
-        for decoded in self.decode_packets(container, stream, decoder):
-            pts = decoded.getPTS()
-            if pts is None:
-                raise VideoError("The decoder returned a frame without a display timestamp.")
-            if pts < origin and previous is None:
-                continue
-            seconds = float((pts - origin) * time_base)
-            if not math.isfinite(seconds) or seconds < 0 or (previous is not None and pts <= previous):
-                raise VideoError("The decoder did not return ordered display timestamps.")
-            previous = pts
-            pixels = self.torch.from_dlpack(decoded)
-            if not pixels.is_cuda or pixels.ndim != 3 or pixels.shape[0] != 3 or pixels.dtype != self.torch.uint8:
-                raise VideoError("The decoder did not return planar RGB CUDA frames.")
-            owned = pixels.clone()
-            self.torch.cuda.synchronize(owned.device)
-            yield Frame(pts, seconds, owned)
-
-    def decode_packets(self, container, stream, decoder):
+    def display_frames(self, container, stream, decoder, seek_before):
         codec = stream.codec_context.name
         extra = bytes(stream.codec_context.extradata or b"")
         filter_name = ANNEX_B.get(codec)
         converter = BitStreamFilterContext(filter_name, in_stream=stream) if filter_name and extra[:1] == b"\x01" else None
         parameter_sets = extra if extra.startswith(START_CODES) else b""
-        for packet in container.demux(stream):
-            if packet.pts is None and packet.dts is None:
-                continue
+
+        def decode_packet(packet):
+            nonlocal parameter_sets
             filtered = converter.filter(packet) if converter else (packet,)
             for item in filtered:
                 payload = bytes(item)
@@ -173,7 +150,14 @@ class Nvdec:
                 if item.pts is not None:
                     packet_data.pts = item.pts
                 yield from decoder.Decode(packet_data)
-        if flush := getattr(decoder, "Flush", None):
-            yield from flush()
-        else:
-            yield from decoder.Decode(self.native.PacketData())
+
+        duration = float(stream.duration * stream.time_base) if stream.duration and stream.duration > 0 else None
+        for decoded, seconds, _ in recording_frames(
+            container, stream, decoder, decode_packet, Event(), float(stream.average_rate or 30),
+            seek_before, self.native.PacketData(), require_timestamps=True, recording_duration=duration,
+        ):
+            pixels = self.torch.from_dlpack(decoded)
+            if not pixels.is_cuda or pixels.ndim != 3 or pixels.shape[0] != 3 or pixels.dtype != self.torch.uint8:
+                raise VideoError("The decoder did not return planar RGB CUDA frames.")
+            self.torch.cuda.synchronize(pixels.device)
+            yield Frame(decoded.getPTS(), seconds, pixels.clone())

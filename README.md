@@ -1,10 +1,34 @@
 # Standalone video ReID pipeline
 
-The local recording import page and HTTP API demux submitted recordings with PyAV/FFmpeg, decode RGB frames with NVDEC, and write detection windows, track crops and checkpoints to PostgreSQL. After recording indexing, the worker embeds current person and vehicle crops and reports pending, searchable, failed and skipped outcomes. The job reaches complete after recording indexing, all supported current outcomes and the Scene receipt succeed. Scene indexing is delivered in DLP-05.
+Import recordings and search them by photo on one CUDA workstation. The worker demuxes files with PyAV/FFmpeg, decodes RGB frames with NVDEC and persists track crops, timestamps and FastReID outcomes. An import completes once recording indexing and all supported current crops succeed. Search uses only compatible current person or vehicle vectors.
+
+[Compare the two pipelines and inspect the source map](docs/reid-isolation.md) · [Ingestion HLD](docs/reid-ingestion.svg) · [Search HLD](docs/reid-search.svg)
+
+File ingestion uses Semantic VA ByteTrack and selects the tallest eligible sighting from confirmation onward. Existing imports keep their saved crops. Reimport old recordings to apply the new selection rule. The previous checkpoint format cannot resume under this tracker. Both FastReID routes use direct bicubic resize.
+
+## Local Docker database and pgAdmin
+
+From the repository root, start Docker Desktop and run `python scripts/setup_local_db.py`. This optional setup starts PostgreSQL 17 with pgvector and pgAdmin on loopback. It creates dedicated application and test databases and keeps both services' state in named volumes. The script creates passwords once in the Git-ignored `data/local-db` directory. Keep these files private and retain them across restarts.
+
+Open [pgAdmin](http://127.0.0.1:55050) with `admin@reid.example.com` and the contents of `data/local-db/pgadmin.password`. Expand **Servers → ReID local** and use `data/local-db/reid.password` for the database role `reid_app`. The registered server uses `db:5432` inside Docker. Windows applications connect to `127.0.0.1:55432`.
+
+In the local PowerShell session that runs the API or tests, set the two URLs with these commands.
+
+```powershell
+$dbPassword = (Get-Content -LiteralPath '.\data\local-db\reid.password' -Raw).Trim()
+$env:REID_DATABASE_URL = "postgresql://reid_app:${dbPassword}@127.0.0.1:55432/reid_pipeline"
+$env:REID_TEST_DATABASE_URL = "postgresql://reid_app:${dbPassword}@127.0.0.1:55432/reid_test"
+```
+
+Check services with `docker compose -f compose.local.yaml ps`. Stop them with `docker compose -f compose.local.yaml stop`. Rerun the setup script to start them again. Database initialization runs only on a fresh PostgreSQL volume.
+
+### Remote CUDA workstation
+
+Use the host PostgreSQL server and its own credentials on the remote machine. Skip the Docker setup there. Point the API and tests at separate host databases on `127.0.0.1:5432` with the `vector` extension installed in `public` and support for `halfvec(2048)`. The Docker URLs above apply only on the local workstation.
 
 ## Run locally
 
-Use a CUDA-enabled NVIDIA system with compatible PyTorch/TorchVision and PyNvVideoCodec, PostgreSQL with pgvector, and Node.js. Provide the local TorchScript detector artifact and its class-label sidecar. The detector manifest contains `artifact`, `sha256`, `labels` and `labels_sha256`. Paths can be relative to the manifest. Optional `input_height` and `min_score` configure the model input geometry and score floor.
+Use a CUDA-enabled NVIDIA system with compatible PyTorch/TorchVision and PyNvVideoCodec, PostgreSQL with pgvector, and Node.js. Provide the local TorchScript detector artifact and its class-label sidecar. The detector manifest contains `artifact`, `sha256`, `labels` and `labels_sha256`. Paths can be relative to the manifest. Recording ingestion and reference photos share the Semantic VA defaults of `input_height=640` and `min_score=0.35`. Explicit values in the detector manifest override these defaults.
 
 The pinned source detector loads with PyTorch 2.14.0 and TorchVision 0.29.0. Its serialized graph requires a TorchScript operator that PyTorch 2.11 lacks. The setup below uses the official CUDA 12.6 builds on Windows. The source project uses the same versions from the `cu132` index with CUDA 13.2.
 
@@ -15,9 +39,10 @@ python -m venv .venv
 $Python = (Resolve-Path '.\.venv\Scripts\python.exe').Path
 & $Python -m pip install torch==2.14.0+cu126 torchvision==0.29.0+cu126 --index-url https://download.pytorch.org/whl/cu126
 & $Python -m pip install -e ".[cuda,test]"
-$env:REID_DATABASE_URL = '<your local pgvector database URL>'
+# Set REID_DATABASE_URL first using the appropriate database setup above.
 $env:REID_MEDIA_ROOT = 'data'
 $env:REID_DETECTOR_MANIFEST = '<path to local detector manifest.json>'
+$env:REID_MODEL_MANIFEST = '<path to reid-manifest.json beside the two FastReID files>'
 & $Python -m reid_pipeline.api
 ```
 
@@ -38,11 +63,17 @@ For imports, set `REID_MODEL_MANIFEST` to a direct-resize manifest paired with i
 ```powershell
 $env:REID_MODEL_MANIFEST = '<path to direct-resize reid-manifest.json>'
 $env:REID_TEST_MODEL_MANIFEST = $env:REID_MODEL_MANIFEST
-$env:REID_TEST_DATABASE_URL = '<dedicated local pgvector test database URL>'
+# Set REID_TEST_DATABASE_URL first using the appropriate database setup above.
 & $Python -m pytest -q -rs tests/test_identity_outcomes.py
 ```
 
-TC14 runs both pinned models on CUDA and compares the saved-crop pathway with the shared inference call used for reference crops. The remaining cases use PostgreSQL, with a controlled Scene receipt for completion checks.
+TC14 runs both pinned models on CUDA and compares the saved-crop pathway with the shared inference call used for reference crops. The remaining cases use PostgreSQL.
+
+## Search an imported recording
+
+Open [Search](http://127.0.0.1:3000/search), choose a JPEG or PNG, and select a detected person or vehicle. Set optional source and local time filters. Select **Find matches** and open a result to view the recorded occurrence. The [HTTP contract and diagrams](docs/reid-isolation.md) describe reference upload, search, snapshots and excerpts.
+
+Run `python -m pytest -q tests/test_search.py tests/test_browser_progress.py` in the configured environment. The integration tests use the test database, deterministic detector and encoder fixtures, and real media encoding. Browser verification also requires the production web build and Chromium described below.
 
 ## Verify DLP-01
 
@@ -62,4 +93,4 @@ On a Windows CUDA workstation, run the two native DLP-01 acceptance cases from t
 
 Set `$Python` to the CUDA-enabled environment's `python.exe`. The Python runner runs directly from PowerShell without loading a PowerShell script. The runner requires both TC4 and TC10 to pass and writes JUnit XML under `data/dlp01-verification`. For a custom fixture, set `REID_TEST_DETECTOR_MANIFEST` and `REID_TEST_DETECTOR_RECORDING` and run `pytest tests/test_native_video.py` directly.
 
-[Confirmed implementation plan](docs/dev-loop-plan.md)
+[Original revision 1 plan](docs/dev-loop-plan.md) · [Current isolated scope](docs/reid-isolation.md)

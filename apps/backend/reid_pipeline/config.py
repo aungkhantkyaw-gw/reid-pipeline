@@ -17,6 +17,7 @@ class Settings:
     api_port: int = 8080
     web_port: int = 3000
     reid_manifest: Path | None = None
+    zones_path: Path | None = None
 
     def __post_init__(self):
         dimensions = (self.sample_fps, self.window_sec, self.stride_sec)
@@ -35,6 +36,7 @@ class Settings:
         reid_manifest = os.environ.get("REID_MODEL_MANIFEST")
         return cls(
             dsn=os.environ["REID_DATABASE_URL"],
+            zones_path=Path(os.environ.get("REID_ZONES_PATH", "zones.yaml")),
             media_root=Path(os.environ.get("REID_MEDIA_ROOT", "data")),
             detector_manifest=Path(manifest) if manifest else None,
             reid_manifest=Path(reid_manifest) if reid_manifest else None,

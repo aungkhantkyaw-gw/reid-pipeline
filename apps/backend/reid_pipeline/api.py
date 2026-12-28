@@ -5,7 +5,7 @@ import logging
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from fastapi import FastAPI, File, Form, Query, Request, UploadFile
+from fastapi import FastAPI, File, Form, Query, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 import psycopg
@@ -13,7 +13,9 @@ import uvicorn
 
 from .config import Settings
 from .ingest import IngestionService, build_service
+from .match_media import match_content
 from .media import InvalidMedia, UploadTooLarge
+from .search import PHOTO_BYTES, Search, SearchError, SearchRequest
 from .video import CapabilityError
 
 
@@ -56,23 +58,38 @@ def create_app(ingestion: IngestionService) -> FastAPI:
         finally:
             ingestion.worker.close()
 
-    app = FastAPI(title="Standalone ReID ingestion", version="1", lifespan=lifespan)
+    app = FastAPI(title="Standalone ReID", version="1", lifespan=lifespan)
+    search = Search(ingestion)
+    private = {"Cache-Control": "no-store"}
 
     @app.middleware("http")
     async def restrict_local_access(request, call_next):
         if not local_request(request, settings):
             return failure(403, "local_access_only", "Use the service from the installation machine.")
-        if request.method == "POST" and request.url.path == "/v1/imports":
+        if request.method == "POST" and request.url.path in ("/v1/imports", "/v1/references"):
+            limit = PHOTO_BYTES if request.url.path == "/v1/references" else settings.max_upload_bytes
             size = request.headers.get("content-length")
             if size is not None and (not size.isdecimal() or len(size) > 20):
-                return failure(400, "invalid_upload", "Invalid recording upload length.")
-            if size is not None and int(size) > settings.max_upload_bytes + 64 * 1024:
-                return failure(413, "upload_too_large", "The recording exceeds the configured upload limit.")
+                return failure(400, "invalid_upload", "Invalid upload length.")
+            if size is not None and int(size) > limit + 64 * 1024:
+                return failure(413, "upload_too_large", "The file exceeds the upload limit.")
         return await call_next(request)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_request, _exc):
+        if _request.url.path == "/v1/search":
+            return failure(422, "invalid_search", "Check the selection, result count and time range.")
+        if _request.url.path == "/v1/references":
+            return failure(422, "invalid_photo", "Choose a JPEG or PNG photo.")
         return failure(422, "invalid_request", "Check the recording, source identifier or recording start.")
+
+    @app.exception_handler(SearchError)
+    async def search_error(_request, exc):
+        return failure(exc.status, exc.code, str(exc))
+
+    @app.exception_handler(CapabilityError)
+    async def unavailable(_request, exc):
+        return failure(503, exc.code, str(exc))
 
     @app.exception_handler(psycopg.Error)
     async def db_unavailable(_request, exc):
@@ -81,8 +98,31 @@ def create_app(ingestion: IngestionService) -> FastAPI:
 
     @app.get("/v1/capabilities")
     def read_capabilities():
-        pending = {"available": False, "code": "capability_pending"}
-        return {"import": ingestion.worker.import_status(), "reid": ingestion.worker.reid_status(), "scene": pending, "media": pending}
+        return {"import": ingestion.worker.import_status(), "reid": ingestion.worker.reid_status(),
+                "media": {"available": True}, "ranking_modes": ["similarity"]}
+
+    @app.post("/v1/references")
+    def upload_reference(response: Response, photo: UploadFile = File()):
+        response.headers.update(private)
+        with photo.file as stream:
+            return search.upload(stream.read(PHOTO_BYTES + 1))
+
+    @app.get("/v1/references/{reference_id}/preview")
+    def preview(reference_id: UUID):
+        return Response(search.preview(reference_id), media_type="image/jpeg", headers=private)
+
+    @app.post("/v1/search")
+    def find_matches(request: SearchRequest, response: Response):
+        response.headers.update(private)
+        return search.search(request)
+
+    @app.get("/v1/matches/{match_id}/snapshot")
+    def snapshot(match_id: UUID):
+        return Response(match_content(search, match_id, video=False), media_type="image/jpeg", headers=private)
+
+    @app.get("/v1/matches/{match_id}/excerpt")
+    def playback(match_id: UUID):
+        return Response(match_content(search, match_id, video=True), media_type="video/mp4", headers=private)
 
     @app.post("/v1/imports", status_code=202)
     def register_import(

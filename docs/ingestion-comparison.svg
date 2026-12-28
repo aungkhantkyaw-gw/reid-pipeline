@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="1256" viewBox="0 0 1440 1256" role="img" aria-labelledby="title description">
+<title id="title">Recorded video ingestion across Semantic VA and standalone ReID</title>
+<desc id="description">Two file ingestion flows side by side. Semantic VA indexes scene clips and saves appearance and ReID vectors. Standalone stores tracking metadata and current ReID outcomes only.</desc>
+<defs><marker id="arr" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M1 1L7 4L1 7Z" fill="#627991"/></marker></defs>
+<g font-family="Segoe UI, Arial, sans-serif">
+<rect x="0" y="0" width="1440" height="1256" rx="0" fill="#fff" stroke="none" stroke-width="1.6"/>
+<text x="42" y="57" fill="#152c46" font-size="42" font-weight="700" text-anchor="start">Recorded video ingestion</text>
+<text x="44" y="96" fill="#425870" font-size="21" font-weight="400" text-anchor="start">File import with object detection enabled   /   Read each system from top to bottom</text>
+<rect x="914" y="76" width="13" height="13" rx="4" fill="#9b5015" stroke="none" stroke-width="1.6"/>
+<text x="936" y="89" fill="#425870" font-size="18" font-weight="600" text-anchor="start">Scene / appearance</text>
+<rect x="1144" y="76" width="13" height="13" rx="4" fill="#006e64" stroke="none" stroke-width="1.6"/>
+<text x="1166" y="89" fill="#425870" font-size="18" font-weight="600" text-anchor="start">ReID</text>
+<rect x="1253" y="76" width="13" height="13" rx="4" fill="#1756a1" stroke="none" stroke-width="1.6"/>
+<text x="1275" y="89" fill="#425870" font-size="18" font-weight="600" text-anchor="start">Stored state</text>
+<rect x="40" y="128" width="660" height="1050" rx="20" fill="#f4f7fb" stroke="#e4ebf3" stroke-width="1.6"/>
+<rect x="40" y="128" width="660" height="88" rx="16" fill="#203e66" stroke="none" stroke-width="1.6"/>
+<text x="370" y="165" fill="#fff" font-size="29" font-weight="700" text-anchor="middle">semantic-va</text>
+<text x="370" y="196" fill="#f4f9ff" font-size="19" font-weight="400" text-anchor="middle">Resident pipeline   /   Scene + Appearance + ReID</text>
+<rect x="740" y="128" width="660" height="1050" rx="20" fill="#f4f7fb" stroke="#e4ebf3" stroke-width="1.6"/>
+<rect x="740" y="128" width="660" height="88" rx="16" fill="#0a625b" stroke="none" stroke-width="1.6"/>
+<text x="1070" y="165" fill="#fff" font-size="29" font-weight="700" text-anchor="middle">reid-pipeline</text>
+<text x="1070" y="196" fill="#f4f9ff" font-size="19" font-weight="400" text-anchor="middle">Standalone FastAPI   /   One CUDA worker</text>
+<rect x="69" y="238" width="602" height="86" rx="12" fill="#fff" stroke="#c4d1df" stroke-width="1.6"/>
+<text x="370" y="276" fill="#152c46" font-size="22" font-weight="650" text-anchor="middle">Register a file in managed storage</text>
+<text x="370" y="304" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">IngestionManager  ·  reserve the import job</text>
+<rect x="769" y="238" width="602" height="86" rx="12" fill="#fff" stroke="#c4d1df" stroke-width="1.6"/>
+<text x="1070" y="276" fill="#152c46" font-size="22" font-weight="650" text-anchor="middle">Upload a recording via POST /v1/imports</text>
+<text x="1070" y="304" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">Validate  ·  hash  ·  store file  ·  queue job</text>
+<path d="M370 324 V348" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="69" y="352" width="602" height="86" rx="12" fill="#fff" stroke="#c4d1df" stroke-width="1.6"/>
+<text x="370" y="390" fill="#152c46" font-size="22" font-weight="650" text-anchor="middle">PyAV demux → NVDEC on CUDA</text>
+<text x="370" y="418" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">Preserve the original frame timing</text>
+<path d="M1070 324 V348" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="769" y="352" width="602" height="86" rx="12" fill="#fff" stroke="#c4d1df" stroke-width="1.6"/>
+<text x="1070" y="390" fill="#152c46" font-size="22" font-weight="650" text-anchor="middle">PyAV demux → NVDEC on CUDA</text>
+<text x="1070" y="418" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">Preserve the original frame timing</text>
+<path d="M370 438 V454" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" />
+<path d="M370 454 H214 V474" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#arr)"/>
+<path d="M370 454 H526 V474" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="69" y="478" width="290" height="86" rx="12" fill="#fff6e8" stroke="#ebc991" stroke-width="1.6"/>
+<text x="214" y="516" fill="#9b5015" font-size="22" font-weight="650" text-anchor="middle">ClipBuffer</text>
+<text x="214" y="544" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">Overlapping windows</text>
+<rect x="381" y="478" width="290" height="86" rx="12" fill="#fff" stroke="#c4d1df" stroke-width="1.6"/>
+<text x="526" y="516" fill="#152c46" font-size="22" font-weight="650" text-anchor="middle">DetectStage</text>
+<text x="526" y="544" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">2 fps  ·  640 px  ·  ≥ 0.35</text>
+<path d="M214 564 V588" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#arr)"/>
+<path d="M526 564 V588" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="69" y="592" width="290" height="86" rx="12" fill="#fff6e8" stroke="#ebc991" stroke-width="1.6"/>
+<text x="214" y="630" fill="#9b5015" font-size="22" font-weight="650" text-anchor="middle">Cosmos-Embed1</text>
+<text x="214" y="658" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">Scene → clip_vectors</text>
+<rect x="381" y="592" width="290" height="86" rx="12" fill="#fff" stroke="#c4d1df" stroke-width="1.6"/>
+<text x="526" y="630" fill="#152c46" font-size="22" font-weight="650" text-anchor="middle">ByteTrack</text>
+<text x="526" y="658" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">Tallest confirmed crop</text>
+<path d="M214 678 V694 H370" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" />
+<path d="M526 678 V694 H370" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" />
+<path d="M370 694 V714" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="69" y="718" width="602" height="86" rx="12" fill="#eaf1ff" stroke="#b6cdee" stroke-width="1.6"/>
+<text x="370" y="756" fill="#1756a1" font-size="22" font-weight="650" text-anchor="middle">Finish the file index</text>
+<text x="370" y="784" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">Clip rows + detection data  ·  crop revision in track_appearance</text>
+<path d="M370 804 V820" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" />
+<path d="M370 820 H214 V840" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#arr)"/>
+<path d="M370 820 H526 V840" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="69" y="844" width="290" height="86" rx="12" fill="#fff6e8" stroke="#ebc991" stroke-width="1.6"/>
+<text x="214" y="882" fill="#9b5015" font-size="22" font-weight="650" text-anchor="middle">SigLIP 2</text>
+<text x="214" y="910" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">Appearance vector</text>
+<rect x="381" y="844" width="290" height="86" rx="12" fill="#e4f6f1" stroke="#84c8b7" stroke-width="1.6"/>
+<text x="526" y="882" fill="#006e64" font-size="22" font-weight="650" text-anchor="middle">FastReID</text>
+<text x="526" y="910" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">Person or vehicle</text>
+<path d="M214 930 V946 H370" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" />
+<path d="M526 930 V946 H370" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" />
+<path d="M370 946 V966" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="69" y="970" width="602" height="86" rx="12" fill="#eaf1ff" stroke="#b6cdee" stroke-width="1.6"/>
+<text x="370" y="1008" fill="#1756a1" font-size="22" font-weight="650" text-anchor="middle">Save both outcomes for the same crop</text>
+<text x="370" y="1036" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">track_appearance  +  track_reid</text>
+<path d="M370 1056 V1080" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="69" y="1084" width="602" height="76" rx="12" fill="#fff" stroke="#c4d1df" stroke-width="1.6"/>
+<text x="370" y="1117" fill="#152c46" font-size="22" font-weight="650" text-anchor="middle">Job completed</text>
+<text x="370" y="1145" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">File indexed  ·  appearance and ReID checks passed</text>
+<path d="M1070 438 V474" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="769" y="478" width="602" height="86" rx="12" fill="#fff" stroke="#c4d1df" stroke-width="1.6"/>
+<text x="1070" y="516" fill="#152c46" font-size="22" font-weight="650" text-anchor="middle">TorchScript detector</text>
+<text x="1070" y="544" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">2 fps  ·  640 px input height  ·  score ≥ 0.35</text>
+<path d="M1070 564 V588" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="769" y="592" width="602" height="86" rx="12" fill="#fff" stroke="#c4d1df" stroke-width="1.6"/>
+<text x="1070" y="630" fill="#152c46" font-size="22" font-weight="650" text-anchor="middle">ByteTrack</text>
+<text x="1070" y="658" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">Tallest confirmed crop from the original frame</text>
+<path d="M1070 678 V714" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="769" y="718" width="602" height="86" rx="12" fill="#eaf1ff" stroke="#b6cdee" stroke-width="1.6"/>
+<text x="1070" y="756" fill="#1756a1" font-size="22" font-weight="650" text-anchor="middle">Save windows, crops and checkpoint</text>
+<text x="1070" y="784" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">clip_window  ·  track  ·  track_crop  ·  mark file indexed at EOF</text>
+<path d="M1070 804 V840" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="769" y="844" width="602" height="86" rx="12" fill="#e4f6f1" stroke="#84c8b7" stroke-width="1.6"/>
+<text x="1070" y="882" fill="#006e64" font-size="22" font-weight="650" text-anchor="middle">FastReID on current JPEG crops</text>
+<text x="1070" y="910" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">Market1501 for people  ·  VeRi for cars, trucks and buses</text>
+<path d="M1070 930 V966" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="769" y="970" width="602" height="86" rx="12" fill="#eaf1ff" stroke="#b6cdee" stroke-width="1.6"/>
+<text x="1070" y="1008" fill="#1756a1" font-size="22" font-weight="650" text-anchor="middle">Write identity_outcome</text>
+<text x="1070" y="1036" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">Check job generation, crop revision and active model</text>
+<path d="M1070 1056 V1080" fill="none" stroke="#627991" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#arr)"/>
+<rect x="769" y="1084" width="602" height="76" rx="12" fill="#fff" stroke="#c4d1df" stroke-width="1.6"/>
+<text x="1070" y="1117" fill="#152c46" font-size="22" font-weight="650" text-anchor="middle">Job complete</text>
+<text x="1070" y="1145" fill="#425870" font-size="18.5" font-weight="400" text-anchor="middle">File indexed  ·  all supported current crops succeeded</text>
+<text x="42" y="1211" fill="#152c46" font-size="19" font-weight="600" text-anchor="start">Detector values are defaults. Both systems use 2,048-dimensional FastReID vectors.</text>
+<text x="42" y="1239" fill="#425870" font-size="19" font-weight="400" text-anchor="start">Person input differs at 384 × 128 (H × W). Semantic VA pads the crop. Standalone resizes directly.</text>
+</g>
+</svg>

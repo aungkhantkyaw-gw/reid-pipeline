@@ -1,10 +1,13 @@
+"""Semantic VA detector tracking and crop selection with standalone persistence."""
 from dataclasses import dataclass, field
+from collections import defaultdict
 from io import BytesIO
-import math
+import pathlib
+from types import SimpleNamespace
 
 from PIL import Image
 
-from .detector import Detection
+from . import bytetrack
 from .video import Frame
 
 
@@ -12,126 +15,157 @@ from .video import Frame
 class Crop:
     area_pixels: int
     offset_sec: float
+    height_px: int
     key: str | None = None
     jpeg: bytes | None = field(default=None, repr=False)
 
 
 @dataclass
 class Track:
+    """Durable evidence from a confirmed ByteTrack track."""
     key: int
     label: str
     box: tuple[float, float, float, float]
     first_sec: float
     last_sec: float
-    hits: int = 1
-    misses: int = 0
     best: Crop | None = None
-
-    @property
-    def confirmed(self):
-        return self.hits >= 2
-
-    def snapshot(self):
-        best = None
-        if self.best is not None:
-            if not self.best.key:
-                raise ValueError("The checkpoint crop must be durable before serialization.")
-            best = {"area_pixels": self.best.area_pixels, "offset_sec": self.best.offset_sec, "key": self.best.key}
-        return {
-            "key": self.key, "label": self.label, "box": list(self.box),
-            "first_sec": self.first_sec, "last_sec": self.last_sec,
-            "hits": self.hits, "misses": self.misses, "best": best,
-        }
-
-    @classmethod
-    def restore(cls, state):
-        return cls(
-            key=state["key"], label=state["label"], box=tuple(state["box"]),
-            first_sec=state["first_sec"], last_sec=state["last_sec"],
-            hits=state["hits"], misses=state["misses"], best=Crop(**state["best"]) if state["best"] else None,
-        )
+    details: dict = field(default_factory=dict)
 
 
-def overlap(left, right) -> float:
-    x1, y1, x2, y2 = left
-    a1, b1, a2, b2 = right
-    intersection = max(0.0, min(x2, a2) - max(x1, a1)) * max(0.0, min(y2, b2) - max(y1, b1))
-    union = (x2 - x1) * (y2 - y1) + (a2 - a1) * (b2 - b1) - intersection
-    return intersection / union if union > 0 else 0.0
+def _keep_best_crops(tracks, detections, item) -> None:
+    """Keep each track's largest sighting, cropped from the full-resolution frame.
+
+    Runs on the detector thread and stays on the GPU until a crop actually
+    replaces the incumbent, so an object that never gets bigger costs one
+    comparison per frame and no copy.
+    """
+    by_id = {t.track_id: t for t in tracks}
+    h, w = item.full.shape[-2:]
+    for det in detections:
+        track = by_id.get(det.track_id)
+        if track is None:
+            continue
+        x0, y0, x1, y1 = det.bbox
+        # round, not int: a normalised box of 0.50 - 0.40 is 0.0999... in
+        # float, so truncation calls a 108px person 107 and biases every crop
+        # height down by up to a pixel. `crop_px` is compared against thresholds
+        # and bucketed in evaluations, so the bias would be systematic.
+        px = round((y1 - y0) * h)
+        if px <= track.best_px:
+            continue
+        a, b = max(int(x0 * w), 0), max(int(y0 * h), 0)
+        c, d = min(int(x1 * w), w), min(int(y1 * h), h)
+        if c - a < 4 or d - b < 4:
+            continue
+        track.best_crop = item.full[:, b:d, a:c].to("cpu").numpy()
+        track.best_px = px
+        track.best_pts = item.pts
 
 
-def retain_largest_crop(track: Track, frame: Frame) -> None:
-    _, height, width = frame.rgb.shape
-    x1, y1, x2, y2 = track.box
-    left, top = max(0, math.floor(x1 * width)), max(0, math.floor(y1 * height))
-    right, bottom = min(width, math.ceil(x2 * width)), min(height, math.ceil(y2 * height))
-    if right <= left or bottom <= top:
-        return
-    area = (right - left) * (bottom - top)
-    if track.best is not None and area <= track.best.area_pixels:
-        return
-    pixels = frame.rgb[:, top:bottom, left:right].permute(1, 2, 0).contiguous().cpu().numpy()
-    with BytesIO() as output:
-        Image.fromarray(pixels).save(output, format="JPEG", quality=92)
-        track.best = Crop(area, frame.offset_sec, jpeg=output.getvalue())
+def evidence(track: bytetrack.Track) -> Track:
+    # Publish only newly selected crops. A restored track keeps its best_px
+    # and best_pts while the already published JPEG stays in the media store.
+    crop = None
+    if track.best_crop is not None:
+        pixels = track.best_crop.transpose(1, 2, 0)
+        with BytesIO() as buffer:
+            Image.fromarray(pixels).save(buffer, format="JPEG", quality=92)
+            crop = Crop(pixels.shape[0] * pixels.shape[1], track.best_pts, track.best_px, jpeg=buffer.getvalue())
+    return Track(track.track_id, track.cls, track.bbox, track.first_pts, track.last_pts, best=crop,
+                 details={"hits": track.hits, "path": track.path, "zones": sorted(track.zones),
+                          "first_wall": track.first_wall, "last_wall": track.last_wall})
 
 
-class Tracker:
-    """Class-aware association with lower-score observations used only for recovery."""
+class Tracker(bytetrack.ByteTrack):
+    """Checkpoint the source tracker in insertion order, including tentative tracks."""
 
-    def __init__(self, active=(), next_key=1, max_misses=10):
-        self.active = {track.key: track for track in active}
+    def __init__(self, next_key=1):
         self.next_key = next_key
-        self.max_misses = max_misses
+        super().__init__(ids=self._allocate())
+
+    def _allocate(self):
+        while True:
+            key = self.next_key
+            self.next_key += 1
+            yield key
+
+    def update_frame(self, observations, frame: Frame, zones=()):
+        detections = [bytetrack.Detection(d.label, d.score, d.box) for d in observations]
+        tracked = self.update(detections, frame.offset_sec)
+        _keep_best_crops(self.tracks(), tracked, SimpleNamespace(full=frame.rgb, pts=frame.offset_sec))
+        _zone_hits(zones, tracked)
+        return tracked
+
+    def snapshot(self):
+        tracks = []
+        for track in self._tracks:
+            row = vars(track).copy()
+            del row["best_crop"]
+            row["zones"] = sorted(track.zones)
+            tracks.append(row)
+        return {"next_key": self.next_key, "tracks": tracks}
 
     @classmethod
     def restore(cls, state):
-        return cls((Track.restore(value) for value in state["tracks"]), state["next_key"])
+        tracker = cls(state["next_key"])
+        for row in state["tracks"]:
+            tracker._tracks.append(bytetrack.Track(**{**row, "zones": set(row["zones"])}))
+        return tracker
 
-    def snapshot(self):
-        return {"next_key": self.next_key, "tracks": [track.snapshot() for track in self.active.values()]}
 
-    def update(self, detections: list[Detection], frame: Frame) -> list[Track]:
-        high = [detection for detection in detections if detection.score >= 0.6]
-        low = [detection for detection in detections if detection.score < 0.6]
-        available = set(self.active)
-        observed, unmatched_high = self._associate(high, available, frame.offset_sec)
-        recovered, _ = self._associate(low, available, frame.offset_sec)
-        observed.extend(recovered)
-        for detection in unmatched_high:
-            track = Track(self.next_key, detection.label, detection.box, frame.offset_sec, frame.offset_sec)
-            self.active[track.key] = track
-            observed.append(track)
-            self.next_key += 1
-        for key in available:
-            track = self.active[key]
-            track.misses += 1
-            if track.misses > self.max_misses:
-                del self.active[key]
-        for track in observed:
-            retain_largest_crop(track, frame)
-        return observed
+def _zone_hits(zones, dets) -> dict[str, dict[str, int]]:
+    out: dict[str, dict[str, int]] = {}
+    for zone in zones:
+        counts: dict[str, int] = defaultdict(int)
+        for d in dets:
+            if zone.contains(d.centroid):
+                counts[d.cls] += 1
+                d.zones.add(zone.name)
+        if counts:
+            out[zone.name] = dict(counts)
+    return out
 
-    def _associate(self, detections, available, offset):
-        matches = []
-        for index, detection in enumerate(detections):
-            for key in available:
-                track = self.active[key]
-                if track.label != detection.label:
-                    continue
-                score = overlap(track.box, detection.box)
-                if score >= 0.3:
-                    matches.append((-score, key, index))
-        used = set()
-        observed = []
-        for _, key, index in sorted(matches):
-            if key in available and index not in used:
-                track = self.active[key]
-                track.box = detections[index].box
-                track.last_sec = offset
-                track.hits += 1
-                track.misses = 0
-                available.remove(key)
-                used.add(index)
-                observed.append(track)
-        return observed, [detection for index, detection in enumerate(detections) if index not in used]
+
+@dataclass
+class Zone:
+    """A named polygon in NORMALISED coordinates.
+
+    Normalised so a resolution change does not silently move every zone.
+    """
+
+    name: str
+    polygon: list[tuple[float, float]]
+
+    def contains(self, point) -> bool:
+        x, y = point
+        inside = False
+        n = len(self.polygon)
+        for i in range(n):
+            x0, y0 = self.polygon[i]
+            x1, y1 = self.polygon[(i + 1) % n]
+            if (y0 > y) != (y1 > y):
+                t = (y - y0) / (y1 - y0) if y1 != y0 else 0.0
+                if x < x0 + t * (x1 - x0):
+                    inside = not inside
+        return inside
+
+
+def load_zones(path: str | None) -> dict[str, list[Zone]]:
+    if not path:
+        return {}
+    file = pathlib.Path(path)
+    if not file.exists():
+        return {}
+    import yaml
+
+    raw = yaml.safe_load(file.read_text(encoding="utf-8")) or {}
+    out: dict[str, list[Zone]] = {}
+    for stream_id, zones in raw.items():
+        parsed = []
+        for zone in zones or []:
+            if "polygon" not in zone:
+                continue
+            parsed.append(Zone(name=zone["name"],
+                               polygon=[tuple(p) for p in zone["polygon"]]))
+        out[stream_id] = parsed
+    return out

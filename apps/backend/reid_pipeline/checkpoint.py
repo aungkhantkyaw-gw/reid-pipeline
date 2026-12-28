@@ -2,11 +2,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import math
 
-from .tracking import Tracker, Track
+from .tracking import Tracker
 from .video import Frame, VideoError
 
 
-CHECKPOINT_VERSION = 1
+CHECKPOINT_VERSION = 2
 
 
 def occurrence_time(recorded_start: datetime | None, offset_sec: float) -> datetime | None:
@@ -25,7 +25,9 @@ class Checkpoint:
     sequence: int = 0
     window_start: float = 0.0
     sample_ordinal: int = 0
-    next_sample: int = 0
+    last_push: float = 0.0
+    next_emit: float | None = None
+    frame_times: list[float] = field(default_factory=list)
     pts: int | None = None
     offset: float | None = None
     samples: list[dict] = field(default_factory=list)
@@ -39,29 +41,81 @@ class Checkpoint:
         return cls(
             tracker=Tracker.restore(value["tracker"]), sequence=value["sequence"],
             window_start=value["window_start"], sample_ordinal=value["sample_ordinal"],
-            next_sample=value["next_sample"], pts=value["pts"], offset=value["offset"],
+            last_push=value["last_push"], next_emit=value["next_emit"], frame_times=value["frame_times"],
+            pts=value["pts"], offset=value["offset"],
             samples=value["overlap_frames"],
         )
 
-    def accept_sample(self, frame: Frame, fps: float, observed: list[Track]):
+    def wants_detection(self, pts: float, fps: float) -> bool:
+        # DetectStage.push treats zero as the initial unset last_push.
+        if self.last_push and (pts - self.last_push) < 1.0 / fps:
+            return False
+        self.last_push = pts
+        return True
+
+    def accept_sample(self, frame: Frame, tracked):
         self.sample_ordinal += 1
-        self.pts, self.offset = frame.pts, frame.offset_sec
-        self.next_sample = math.floor(frame.offset_sec * fps + 1e-8) + 1
         self.samples.append({
             "sample": self.sample_ordinal, "pts": frame.pts, "offset_sec": frame.offset_sec,
-            "tracks": [track.key for track in observed],
+            "tracks": [d.track_id for d in tracked if d.track_id is not None],
+            "zones": {str(d.track_id): sorted(d.zones) for d in tracked if d.track_id is not None and d.zones},
         })
+        self.samples = self.samples[-600:]
 
-    def advance_window(self, stride_sec: float):
-        self.sequence += 1
-        self.window_start += stride_sec
-        self.samples = [sample for sample in self.samples if sample["offset_sec"] >= self.window_start]
+    def push_frame(self, frame: Frame, window: float, stride: float) -> bool:
+        """ClipBuffer timing, retaining timestamps instead of tensors for a scene encoder."""
+        self.pts, self.offset = frame.pts, frame.offset_sec
+        if self.next_emit is None:
+            self.next_emit = self.offset + window
+        self.frame_times.append(self.offset)
+        while self.offset - self.frame_times[0] > window:
+            self.frame_times.pop(0)
+        del self.frame_times[:-max(8, int(window * 120))]
+        self.window_start = self.frame_times[0]
+        if self.offset < self.next_emit:
+            return False
+        self.next_emit += stride
+        if self.offset >= self.next_emit:
+            self.next_emit = self.offset + stride
+        return len(self.frame_times) >= 8
+
+    def aggregate(self, confirmed, end):
+        # Resolve tentative detections at window close. Retain confirmations
+        # across overlap even after the corresponding track retires.
+        from collections import Counter
+
+        frames, counts, zone_counts, ids = [], {}, {}, set()
+        for sample in self.samples:
+            if not self.window_start <= sample["offset_sec"] <= end:
+                continue
+            known = dict(sample.get("confirmed", {}))
+            for key in sample["tracks"]:
+                if key in confirmed:
+                    known[str(key)] = confirmed[key].cls
+            sample["confirmed"] = known
+            frames.append(sample)
+            ids.update(map(int, known))
+            for label, count in Counter(known.values()).items():
+                counts[label] = max(counts.get(label, 0), count)
+            zone_hits = Counter((zone, label) for key, label in known.items()
+                                for zone in sample["zones"].get(key, []))
+            for (zone, label), count in zone_hits.items():
+                bucket = zone_counts.setdefault(zone, {})
+                bucket[label] = max(bucket.get(label, 0), count)
+        dwell = {}
+        for track in self.tracker.tracks():
+            if track.track_id in ids:
+                dwell[track.cls] = max(dwell.get(track.cls, 0.0), track.dwell)
+        self.samples = frames
+        return {"sample_count": len(frames), "frames": frames, "confirmed_tracks_by_class": counts,
+                "classes": sorted(counts), "track_ids": sorted(ids), "zone_counts": zone_counts, "dwell": dwell}
 
     def serialize(self):
         return {
             "version": CHECKPOINT_VERSION, "sequence": self.sequence,
             "window_start": self.window_start, "sample_ordinal": self.sample_ordinal,
-            "next_sample": self.next_sample, "pts": self.pts, "offset": self.offset,
+            "last_push": self.last_push, "next_emit": self.next_emit, "frame_times": self.frame_times,
+            "pts": self.pts, "offset": self.offset,
             "overlap_frames": self.samples, "tracker": self.tracker.snapshot(),
         }
 

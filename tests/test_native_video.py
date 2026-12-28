@@ -1,11 +1,32 @@
+import json
 import os
 from pathlib import Path
+import sys
+from unittest.mock import Mock
 
 import av
 import pytest
 
-from reid_pipeline.detector import TorchDetector
+from reid_pipeline.detector import TorchDetector, sha256_file
 from reid_pipeline.video import CapabilityError, Nvdec, load_cuda, probe_video
+
+
+def test_detector_defaults_match_pinned_manifest(tmp_path, monkeypatch):
+    fixture = Path(__file__).parent / "fixtures/dlp01/manifest.json"
+    config = json.loads(fixture.read_text(encoding="utf-8"))
+    assert (config.pop("input_height"), config.pop("min_score")) == (640, 0.35)
+    config["labels"] = str(fixture.parent / config["labels"])
+    artifact = tmp_path / config["artifact"]
+    artifact.write_bytes(b"test detector")
+    config["sha256"] = sha256_file(artifact)
+    manifest = tmp_path / "manifest.json"
+    monkeypatch.setitem(sys.modules, "torchvision", Mock())
+    for overrides, expected in [({}, (640, 0.35)), ({"input_height": 512, "min_score": 0.5}, (512, 0.5))]:
+        manifest.write_text(json.dumps(config | overrides), encoding="utf-8")
+        detector = TorchDetector(manifest, 0)
+        detector.initialize(Mock())
+        assert (detector.height, detector.min_score) == expected
+        assert (detector.identity["input_height"], detector.identity["min_score"]) == expected
 
 
 @pytest.fixture

@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="722" viewBox="0 0 1200 722" role="img" aria-labelledby="title desc">
+<title id="title">ReID Ingestion architecture</title>
+<desc id="desc">Register a recording. POST /v1/imports. File + source + optional start. Decode and sample. PyAV demux · CUDA NVDEC. Display order · original offset. Detect and track. TorchScript · ByteTrack. Confirm after two observations. Publish the best crop. Tallest crop · JPEG 92. Version + offset + checkpoint. Embed current crops. FastReID on one CUDA worker. Batches ≤ 4 · skip other classes. Finalize the import. Save outcomes conditionally. Pending or failed → incomplete.</desc>
+<defs>
+<marker id="a" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+<path d="M0 0L8 4L0 8Z" fill="#067767"/>
+</marker>
+</defs>
+<rect width="1200" height="722" fill="#f4f7fa"/>
+<g font-family="Segoe UI, Arial, sans-serif">
+<text x="50" y="46" fill="#067767" font-weight="700" font-size="17">LOCAL REID    /    01    /    INGESTION</text>
+<text x="50" y="100" fill="#142c46" font-weight="700" font-size="40">Index a recorded video</text>
+<text x="50" y="135" fill="#435773" font-weight="400" font-size="20">Publish one searchable identity per current supported track crop.</text>
+<rect x="914" y="61" width="236" height="46" rx="23" fill="#e4f5ee" stroke="none"/>
+<text x="939" y="90" fill="#067767" font-weight="700" font-size="19">WRITE   /   Identity</text>
+<rect x="50" y="178" width="330" height="160" rx="15" fill="white" stroke="#cddae7"/>
+<rect x="70" y="196" width="47" height="27" rx="7" fill="#e4f5ee" stroke="none"/>
+<text x="83" y="216" fill="#067767" font-weight="700" font-size="17">01</text>
+<text x="70" y="256" fill="#142c46" font-weight="700" font-size="23">Register a recording</text>
+<text x="70" y="288" fill="#435773" font-weight="400" font-size="18">POST /v1/imports</text>
+<text x="70" y="314" fill="#435773" font-weight="400" font-size="18">File + source + optional start</text>
+<rect x="435" y="178" width="330" height="160" rx="15" fill="white" stroke="#cddae7"/>
+<rect x="455" y="196" width="47" height="27" rx="7" fill="#e4f5ee" stroke="none"/>
+<text x="468" y="216" fill="#067767" font-weight="700" font-size="17">02</text>
+<text x="455" y="256" fill="#142c46" font-weight="700" font-size="23">Decode and sample</text>
+<text x="455" y="288" fill="#435773" font-weight="400" font-size="18">PyAV demux · CUDA NVDEC</text>
+<text x="455" y="314" fill="#435773" font-weight="400" font-size="18">Display order · original offset</text>
+<rect x="820" y="178" width="330" height="160" rx="15" fill="white" stroke="#cddae7"/>
+<rect x="840" y="196" width="47" height="27" rx="7" fill="#e4f5ee" stroke="none"/>
+<text x="853" y="216" fill="#067767" font-weight="700" font-size="17">03</text>
+<text x="840" y="256" fill="#142c46" font-weight="700" font-size="23">Detect and track</text>
+<text x="840" y="288" fill="#435773" font-weight="400" font-size="18">TorchScript · ByteTrack</text>
+<text x="840" y="314" fill="#435773" font-weight="400" font-size="18">Confirm after two observations</text>
+<rect x="820" y="394" width="330" height="160" rx="15" fill="white" stroke="#cddae7"/>
+<rect x="840" y="412" width="47" height="27" rx="7" fill="#e4f5ee" stroke="none"/>
+<text x="853" y="432" fill="#067767" font-weight="700" font-size="17">04</text>
+<text x="840" y="472" fill="#142c46" font-weight="700" font-size="23">Publish the best crop</text>
+<text x="840" y="504" fill="#435773" font-weight="400" font-size="18">Tallest crop · JPEG 92</text>
+<text x="840" y="530" fill="#435773" font-weight="400" font-size="18">Version + offset + checkpoint</text>
+<rect x="435" y="394" width="330" height="160" rx="15" fill="white" stroke="#cddae7"/>
+<rect x="455" y="412" width="47" height="27" rx="7" fill="#e4f5ee" stroke="none"/>
+<text x="468" y="432" fill="#067767" font-weight="700" font-size="17">05</text>
+<text x="455" y="472" fill="#142c46" font-weight="700" font-size="23">Embed current crops</text>
+<text x="455" y="504" fill="#435773" font-weight="400" font-size="18">FastReID on one CUDA worker</text>
+<text x="455" y="530" fill="#435773" font-weight="400" font-size="18">Batches ≤ 4 · skip other classes</text>
+<rect x="50" y="394" width="330" height="160" rx="15" fill="white" stroke="#cddae7"/>
+<rect x="70" y="412" width="47" height="27" rx="7" fill="#e4f5ee" stroke="none"/>
+<text x="83" y="432" fill="#067767" font-weight="700" font-size="17">06</text>
+<text x="70" y="472" fill="#142c46" font-weight="700" font-size="23">Finalize the import</text>
+<text x="70" y="504" fill="#435773" font-weight="400" font-size="18">Save outcomes conditionally</text>
+<text x="70" y="530" fill="#435773" font-weight="400" font-size="18">Pending or failed → incomplete</text>
+<path d="M386 258h41" stroke="#067767" stroke-width="3" fill="none" marker-end="url(#a)"/>
+<path d="M771 258h41" stroke="#067767" stroke-width="3" fill="none" marker-end="url(#a)"/>
+<path d="M985 344v42" stroke="#067767" stroke-width="3" fill="none" marker-end="url(#a)"/>
+<path d="M814 474h-41" stroke="#067767" stroke-width="3" fill="none" marker-end="url(#a)"/>
+<path d="M429 474h-41" stroke="#067767" stroke-width="3" fill="none" marker-end="url(#a)"/>
+<rect x="50" y="594" width="1100" height="96" rx="14" fill="#142c46" stroke="none"/>
+<text x="76" y="631" fill="#9ce5da" font-weight="700" font-size="16">SHARED CONTRACT</text>
+<text x="76" y="664" fill="white" font-weight="600" font-size="19">RGB bicubic resize</text>
+<text x="323" y="631" fill="#9ce5da" font-weight="700" font-size="16">PERSON   /   VEHICLE</text>
+<text x="323" y="664" fill="white" font-weight="600" font-size="19">384 × 128   /   256 × 256   (H × W)</text>
+<text x="706" y="631" fill="#9ce5da" font-weight="700" font-size="16">POSTGRESQL   /   PGVECTOR</text>
+<text x="706" y="664" fill="white" font-weight="600" font-size="18">track_crop  +  identity_outcome · halfvec(2048)</text></g></svg>
