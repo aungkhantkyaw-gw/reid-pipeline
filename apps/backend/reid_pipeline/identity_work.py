@@ -21,7 +21,7 @@ class IdentityIndexer:
         for crop in crops:
             if stop.is_set():
                 return False
-            key = crop["track_id"], crop["revision"]
+            key = crop["track_key"], crop["revision"], crop["snapshot_key"]
             model = self.encoder.model_for(crop["object_class"])
             if model == UNSUPPORTED:
                 outcomes.append(IdentityResult(key, model, "skipped", failure="unsupported_class"))

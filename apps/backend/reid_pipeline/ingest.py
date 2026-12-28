@@ -271,7 +271,10 @@ class IngestionService:
             info = probe_video(staged.path)
             self.worker.require_ready()
             key = self.media.promote_recording(staged, recording_id)
+            stat = self.media.resolve(key).stat()
             recording = {
+                "bytes": stat.st_size, "mtime": stat.st_mtime, "fps": info.fps,
+                "width": info.width, "height": info.height,
                 "id": recording_id, "source_key": source_key, "filename": filename, "storage_key": key,
                 "content_identity": staged.content_identity, "recorded_start": recorded_start,
                 "duration_sec": info.duration_sec,

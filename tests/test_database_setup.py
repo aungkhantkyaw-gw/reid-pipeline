@@ -17,7 +17,7 @@ def test_existing_schema_skips_database_create_but_runs_migrations(monkeypatch):
 
     statements = [str(call.args[0]) for call in connection.execute.call_args_list]
     assert not any("CREATE SCHEMA" in statement for statement in statements)
-    assert any("CREATE TABLE IF NOT EXISTS import_job" in statement for statement in statements)
+    assert any("CREATE TABLE IF NOT EXISTS recording_imports" in statement for statement in statements)
 
 
 def test_inaccessible_schema_never_initializes_in_public(monkeypatch):

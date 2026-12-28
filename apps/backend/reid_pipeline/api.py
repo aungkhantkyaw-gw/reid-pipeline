@@ -17,6 +17,7 @@ from .config import Settings
 from .ingest import IngestionService, build_service
 from .match_media import match_content
 from .media import InvalidMedia, UploadTooLarge
+from .ranking import GROUPS
 from .references import PHOTO_BYTES, SearchError
 from .search import Search, SearchRequest
 from .video import CapabilityError
@@ -150,18 +151,22 @@ def create_app(ingestion: IngestionService) -> FastAPI:
     @app.get("/v1/stream-groups")
     def groups():
         with ingestion.database.connect() as conn:
-            return conn.execute("SELECT name, members FROM stream_groups ORDER BY name").fetchall()
+            return conn.execute(GROUPS + " ORDER BY name").fetchall()
 
     @app.post("/v1/stream-groups")
     def save_group(group: StreamGroup):
         if any(not name.strip() or len(name) > 128 for name in [group.name, *group.members]):
             return failure(422, "invalid_group", "Enter a group name and valid source identifiers.")
-        with ingestion.database.connect() as conn:
-            return conn.execute(
-                """INSERT INTO stream_groups VALUES (%s, %s)
-                   ON CONFLICT (name) DO UPDATE SET members=excluded.members RETURNING name, members""",
-                (group.name.strip(), list(dict.fromkeys(m.strip() for m in group.members))),
+        members = list(dict.fromkeys(m.strip() for m in group.members))
+        with ingestion.database.connect() as conn, conn.transaction():
+            row = conn.execute(
+                """INSERT INTO stream_groups (id, name) VALUES (gen_random_uuid(), %s)
+                   ON CONFLICT (name) DO UPDATE SET version=stream_groups.version+1, updated_at=now()
+                   RETURNING id, name""", (group.name.strip(),),
             ).fetchone()
+            conn.execute("DELETE FROM stream_group_streams WHERE group_id=%s", (row["id"],))
+            conn.execute("INSERT INTO stream_group_streams SELECT %s, unnest(%s::text[])", (row["id"], members))
+            return {"name": row["name"], "members": members}
 
     @app.post("/v1/references")
     async def upload_reference(request: Request, response: Response):

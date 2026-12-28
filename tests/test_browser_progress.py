@@ -19,7 +19,7 @@ from test_search import SceneFixture, photo, search_service
 
 
 def completed_fixture(database):
-    job_id, recording_id, track_id = uuid4(), uuid4(), uuid4()
+    job_id, recording_id = uuid4(), uuid4()
     database.register({
         "id": recording_id, "source_key": "north entrance", "storage_key": "recordings/fixture.video",
         "content_identity": "fixture", "recorded_start": datetime(2026, 12, 21, 14, tzinfo=timezone.utc),
@@ -27,24 +27,23 @@ def completed_fixture(database):
     }, job_id, {"fixture": True})
     with database.connect() as connection, connection.transaction():
         connection.execute(
-            """UPDATE import_job SET state = 'complete', recording_indexed = true,
-                      active_reid_model_identity = 'fixture' WHERE id = %s""", (job_id,),
+            """UPDATE recording_imports SET state='complete', completed=true, checkpoint_seq=1,
+                      checkpoint_end=12, resume_state=%s, active_reid_models=%s WHERE id=%s""",
+            (Jsonb({"fixture": True}), Jsonb({"person": "fixture"}), job_id),
         )
         connection.execute(
-            "INSERT INTO recording_checkpoint VALUES (%s, 1, 12, %s)", (job_id, Jsonb({"fixture": True})),
+            """INSERT INTO tracks (run_id,track_key,stream_id,class,first_ts,last_ts,frames,model_id)
+               VALUES (%s,1,'north entrance','person',now(),now(),2,'fixture')""", (job_id,),
         )
         connection.execute(
-            "INSERT INTO track VALUES (%s, %s, %s, 1, 'person', 10, 12, null)", (track_id, recording_id, job_id),
+            """INSERT INTO track_appearance (run_id,track_key,stream_id,class,best_ts,crop_px,crop_path,media_ts)
+               VALUES (%s,1,'north entrance','person',now(),32,'crops/fixture.jpg',12)""", (job_id,),
         )
         connection.execute(
-            "INSERT INTO track_crop VALUES (%s, 1, 'crops/fixture.jpg', 320, 12)", (track_id,),
-        )
-        connection.execute("UPDATE track SET current_crop_revision = 1 WHERE id = %s", (track_id,))
-        vector = "[" + ",".join(["1"] + ["0"] * 2047) + "]"
-        connection.execute(
-            """INSERT INTO identity_outcome
-               VALUES (%s, 1, 'fixture', 'person', 'fixture', 'fixture', 'succeeded', %s::halfvec, null)""",
-            (track_id, vector),
+            """INSERT INTO track_reid (run_id,track_key,crop_path,crop_px,reid_kind,model_id,checkpoint_sha256,
+                                       preprocess_version,status,embedding)
+               VALUES (%s,1,'crops/fixture.jpg',32,'person','fixture','fixture','fixture','succeeded',%s::halfvec)""",
+            (job_id, str([1]+[0]*2047)),
         )
     return job_id
 

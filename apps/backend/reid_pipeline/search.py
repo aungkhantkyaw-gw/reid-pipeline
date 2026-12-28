@@ -178,14 +178,15 @@ class Search:
     def match(self, key):
         job, track, revision = parse_media_id(key)
         with self.database.connect() as conn:
-            row = conn.execute("SELECT object_class FROM track WHERE tracking_run_id=%s AND track_key=%s",
+            row = conn.execute("SELECT class AS object_class FROM track_appearance WHERE run_id=%s AND track_key=%s",
                                (job, track)).fetchone()
             if row and row["object_class"] in CLASS_FAMILIES:
                 self.worker.require_ready()
                 model = self.worker.identity.encoder.model_for(row["object_class"])
                 current = conn.execute(f"""
-                    SELECT c.snapshot_key, c.snapshot_sha256, r.storage_key, r.content_identity, c.media_offset_sec
-                    {CURRENT} AND j.id = %(job)s AND t.track_key = %(track)s AND c.revision = %(revision)s
+                    SELECT ta.crop_path AS snapshot_key, ta.snapshot_sha256, sr.url AS storage_key,
+                           sr.content_identity, ta.media_ts AS media_offset_sec
+                    {CURRENT} AND tr.run_id = %(job)s AND tr.track_key = %(track)s AND tr.crop_revision = %(revision)s
                 """, dict(model_params(model), job=job, track=track, revision=revision)).fetchone()
                 if current:
                     return current

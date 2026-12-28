@@ -1,10 +1,8 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
-from importlib.resources import files
 from hashlib import sha256
 import json
-
-from uuid import UUID, uuid5
+from uuid import UUID
 
 import psycopg
 from psycopg import sql
@@ -12,6 +10,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from .capture_time import file_span
+from .migration import install_schema
 from .reid import CLASS_FAMILIES
 from .tracking import Track
 
@@ -30,148 +29,140 @@ class Window:
     scene_vector: list[float] | None = None
 
 
-def track_identity(job_id: UUID, key: int) -> UUID:
-    return uuid5(job_id, str(key))
-
-
 class EvidenceStore:
-    """Owns the track, crop revision and current identity read model."""
+    """Publish a single current crop and ReID result per (run_id, track_key)."""
 
     def publish(self, connection, job: dict, tracks: list[Track]) -> None:
         for track in tracks:
-            identity = track_identity(job["id"], track.key)
-            row = connection.execute(
-                """INSERT INTO track (id, recording_id, tracking_run_id, track_key, object_class, first_sec, last_sec, details)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                   ON CONFLICT (id) DO UPDATE SET last_sec = EXCLUDED.last_sec, details = EXCLUDED.details
-                   RETURNING current_crop_revision""",
-                (identity, job["recording_id"], job["id"], track.key, track.label, track.first_sec, track.last_sec,
-                 Jsonb(track.details)),
-            ).fetchone()
+            details = track.details
+            connection.execute(
+                """INSERT INTO tracks (run_id, track_key, stream_id, class, first_ts, last_ts,
+                                      frames, zones, path, model_id, first_pts, last_pts, recorded_start, recorded_end)
+                   SELECT run_id, %s, stream_id, %s, coalesce(to_timestamp(%s), started_at),
+                          coalesce(to_timestamp(%s), started_at), %s, %s, %s, %s, %s, %s,
+                          recorded_start + %s * interval '1 second', recorded_start + %s * interval '1 second'
+                   FROM stream_runs WHERE run_id = %s
+                   ON CONFLICT (run_id, track_key) DO UPDATE SET
+                       last_ts = excluded.last_ts, frames = excluded.frames, zones = excluded.zones,
+                       path = excluded.path, last_pts = excluded.last_pts, recorded_end = excluded.recorded_end""",
+                (track.key, track.label, details.get("first_wall"), details.get("last_wall"),
+                 details.get("hits", 1), details.get("zones", []), Jsonb(details.get("path", [])),
+                 job.get("pipeline_identity", {}).get("detector", {}).get("artifact", "unknown"),
+                 track.first_sec, track.last_sec, track.first_sec, track.last_sec, job["id"]),
+            )
             if track.best is not None:
-                self._publish_crop(connection, identity, row["current_crop_revision"], track.best, track.details.get("last_wall"))
+                self._publish_crop(connection, job["id"], track)
 
     @staticmethod
-    def _publish_crop(connection, track_id, revision, crop, best_ts):
+    def _publish_crop(connection, run, track):
+        crop = track.best
         if not crop.key:
             raise ValueError("Cannot publish a crop that has no durable media key.")
-        if revision is not None:
-            current = connection.execute(
-                "SELECT height_px FROM track_crop WHERE track_id = %s AND revision = %s",
-                (track_id, revision),
-            ).fetchone()
-            if current["height_px"] is None:
-                raise ClaimLost("An area-only crop belongs to an earlier tracking pipeline.")
-            if current["height_px"] >= crop.height_px:
-                return
-        new_revision = (revision or 0) + 1
-        connection.execute(
-            """INSERT INTO track_crop (track_id, revision, snapshot_key, area_pixels, media_offset_sec, height_px,
-                                     snapshot_sha256, best_ts)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, to_timestamp(%s))""",
-            (track_id, new_revision, crop.key, crop.area_pixels, crop.offset_sec, crop.height_px,
-             sha256(crop.jpeg).hexdigest() if crop.jpeg is not None else None, best_ts),
-        )
-        if crop.jpeg is not None:
+        kind = CLASS_FAMILIES.get(track.label)
+        row = connection.execute(
+            """WITH winner AS (
+                 INSERT INTO track_appearance (run_id, track_key, stream_id, class, best_ts, crop_px,
+                                               crop_path, media_ts, recorded_at, area_pixels, snapshot_sha256)
+                 SELECT run_id, %s, stream_id, %s, coalesce(to_timestamp(%s), now()), %s, %s, %s,
+                        recorded_start + %s * interval '1 second', %s, %s FROM stream_runs WHERE run_id=%s
+                 ON CONFLICT (run_id, track_key) DO UPDATE SET
+                    crop_px=excluded.crop_px, crop_path=excluded.crop_path, best_ts=excluded.best_ts,
+                    media_ts=excluded.media_ts, recorded_at=excluded.recorded_at,
+                    area_pixels=excluded.area_pixels, snapshot_sha256=excluded.snapshot_sha256,
+                    crop_revision=track_appearance.crop_revision+1
+                 WHERE excluded.crop_px > track_appearance.crop_px
+                 RETURNING run_id, track_key, crop_path, crop_px, crop_revision
+               )
+               INSERT INTO track_reid (run_id, track_key, crop_path, crop_px, crop_revision, reid_kind, status, error_code)
+               SELECT run_id, track_key, crop_path, crop_px, crop_revision, %s, %s, %s FROM winner
+               ON CONFLICT (run_id, track_key) DO UPDATE SET
+                   crop_path=excluded.crop_path, crop_px=excluded.crop_px, crop_revision=excluded.crop_revision,
+                   reid_kind=excluded.reid_kind, status=excluded.status, error_code=excluded.error_code,
+                   error_detail=NULL, embedding=NULL, model_id=NULL, checkpoint_sha256=NULL,
+                   preprocess_version=NULL, embedded_at=NULL
+               RETURNING crop_revision""",
+            (track.key, track.label, track.details.get("last_wall"), crop.height_px, crop.key,
+             crop.offset_sec, crop.offset_sec, crop.area_pixels,
+             sha256(crop.jpeg).hexdigest() if crop.jpeg is not None else None, run,
+             kind, "pending" if kind else "skipped", None if kind else "unsupported_class"),
+        ).fetchone()
+        if row and crop.jpeg is not None:
             connection.execute(
-                """INSERT INTO crop_publication (track_id, revision, jpeg) VALUES (%s, %s, %s)
-                   ON CONFLICT (track_id) DO UPDATE SET revision = EXCLUDED.revision, jpeg = EXCLUDED.jpeg""",
-                (track_id, new_revision, crop.jpeg),
+                """INSERT INTO crop_publication (run_id, track_key, crop_revision, jpeg) VALUES (%s, %s, %s, %s)
+                   ON CONFLICT (run_id, track_key) DO UPDATE
+                   SET crop_revision=excluded.crop_revision, jpeg=excluded.jpeg""",
+                (run, track.key, row["crop_revision"], crop.jpeg),
             )
-        connection.execute(
-            "UPDATE track SET current_crop_revision = %s WHERE id = %s", (new_revision, track_id)
-        )
 
     @staticmethod
     def flush_crops(connection, media):
-        # The single worker owns publication. Rollback or a crash leaves bytes for replay.
         while True:
             with connection.transaction():
                 rows = connection.execute(
-                    """SELECT p.track_id, p.revision, p.jpeg, t.tracking_run_id, t.track_key,
-                              t.current_crop_revision, c.snapshot_sha256
-                       FROM crop_publication p JOIN track t ON t.id = p.track_id
-                       JOIN track_crop c USING (track_id, revision)
-                       ORDER BY p.track_id LIMIT 32 FOR UPDATE OF p, t"""
+                    """SELECT p.*, a.crop_revision AS current_revision, a.snapshot_sha256
+                       FROM crop_publication p JOIN track_appearance a USING (run_id, track_key)
+                       ORDER BY run_id, track_key LIMIT 32 FOR UPDATE OF p, a"""
                 ).fetchall()
                 for row in rows:
-                    if row["revision"] == row["current_crop_revision"]:
+                    if row["crop_revision"] == row["current_revision"]:
                         if sha256(row["jpeg"]).hexdigest() != row["snapshot_sha256"]:
                             raise OSError("Invalid staged crop.")
-                        media.publish_crop(row["tracking_run_id"], row["track_key"], row["jpeg"])
-                    connection.execute("DELETE FROM crop_publication WHERE track_id = %s", (row["track_id"],))
+                        media.publish_crop(row["run_id"], row["track_key"], row["jpeg"])
+                    connection.execute("DELETE FROM crop_publication WHERE run_id=%s AND track_key=%s",
+                                       (row["run_id"], row["track_key"]))
                 if len(rows) < 32:
                     return
 
     @staticmethod
     def pending(connection, job_id, limit):
         return connection.execute(
-            """SELECT t.id AS track_id, t.object_class, c.revision, c.snapshot_key, c.snapshot_sha256
-               FROM track AS t JOIN import_job AS j ON j.id = t.tracking_run_id
-               JOIN track_crop AS c ON c.track_id = t.id AND c.revision = t.current_crop_revision
-               LEFT JOIN identity_outcome AS outcome
-                 ON outcome.track_id = c.track_id AND outcome.crop_revision = c.revision
-                 AND outcome.model_identity = coalesce(j.active_reid_models ->> t.object_class,
-                                                       j.active_reid_models ->> '*')
-               WHERE j.id = %s AND j.recording_indexed AND j.state = 'embedding'
-                 AND j.active_reid_models IS NOT NULL
-                 AND (outcome.state IS NULL OR outcome.state = 'pending')
-               ORDER BY t.track_key LIMIT %s""",
-            (job_id, limit),
+            """SELECT a.track_key, a.class AS object_class, a.crop_revision AS revision,
+                      a.crop_path AS snapshot_key, a.snapshot_sha256
+               FROM track_reid r JOIN track_appearance a USING (run_id, track_key, crop_revision, crop_path, crop_px)
+               JOIN recording_imports j ON j.id=r.run_id
+               WHERE j.id=%s AND j.completed AND j.state='embedding'
+                 AND j.active_reid_models IS NOT NULL AND r.status='pending'
+               ORDER BY a.track_key LIMIT %s""", (job_id, limit),
         ).fetchall()
 
     @staticmethod
     def save_outcome(connection, job, outcome):
-        track_id, revision = outcome.key
+        key, revision, path = outcome.key
         with connection.transaction():
             active = connection.execute(
-                """SELECT active_reid_models FROM import_job
-                   WHERE id = %s AND claim_generation = %s AND state = 'embedding' AND recording_indexed
-                   FOR UPDATE""",
+                """SELECT active_reid_models FROM recording_imports
+                   WHERE id=%s AND claim_generation=%s AND state='embedding' AND completed FOR UPDATE""",
                 (job["id"], job["claim_generation"]),
             ).fetchone()
-            if active is None or active["active_reid_models"] is None:
-                return False
-            track = connection.execute(
-                """SELECT object_class FROM track
-                   WHERE tracking_run_id = %s AND id = %s AND current_crop_revision = %s FOR UPDATE""",
-                (job["id"], track_id, revision),
-            ).fetchone()
-            models = active["active_reid_models"]
-            if track is None or models.get(track["object_class"], models.get("*")) != outcome.model.key:
+            if not active or not active["active_reid_models"]:
                 return False
             vector = json.dumps(outcome.vector, allow_nan=False) if outcome.vector is not None else None
             saved = connection.execute(
-                """INSERT INTO identity_outcome
-                     (track_id, crop_revision, model_identity, model_family, checkpoint_identity,
-                      preprocess_version, state, vector, failure_code)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s::halfvec, %s)
-                   ON CONFLICT (track_id, crop_revision, model_identity) DO UPDATE
-                   SET state = EXCLUDED.state, vector = EXCLUDED.vector, failure_code = EXCLUDED.failure_code
-                   WHERE identity_outcome.state = 'pending'""",
-                (track_id, revision, outcome.model.key, outcome.model.family, outcome.model.checkpoint,
-                 outcome.model.preprocess, outcome.state, vector, outcome.failure),
+                """UPDATE track_reid r SET status=%s, embedding=%s::halfvec, error_code=%s,
+                          model_id=%s, checkpoint_sha256=%s, preprocess_version=%s,
+                          embedded_at=CASE WHEN %s::text='succeeded' THEN now() END
+                   FROM track_appearance a
+                   WHERE r.run_id=%s AND r.track_key=%s AND r.crop_revision=%s AND r.crop_path=%s
+                     AND (a.run_id,a.track_key,a.crop_revision,a.crop_path,a.crop_px) =
+                         (r.run_id,r.track_key,r.crop_revision,r.crop_path,r.crop_px)
+                     AND r.status='pending' AND r.reid_kind=%s AND (%s::jsonb ->> a.class)=%s""",
+                (outcome.state, vector, outcome.failure, outcome.model.stored_id, outcome.model.checkpoint,
+                 outcome.model.preprocess, outcome.state, job["id"], key, revision, path, outcome.model.family,
+                 Jsonb(active["active_reid_models"]), outcome.model.key),
             )
             return saved.rowcount == 1
 
     @staticmethod
     def counts(connection, job_ids):
         return connection.execute(
-            """SELECT t.tracking_run_id AS job_id,
-                      count(*) FILTER (WHERE (r.state IS NULL AND t.object_class = ANY(%s))
-                                       OR r.state = 'pending') AS pending,
-                      count(*) FILTER (WHERE r.state = 'succeeded') AS searchable,
-                      count(*) FILTER (WHERE r.state = 'failed') AS failed,
-                      count(*) FILTER (WHERE (r.state IS NULL AND NOT (t.object_class = ANY(%s)))
-                                       OR r.state = 'skipped') AS skipped
-               FROM track AS t JOIN import_job AS j ON j.id = t.tracking_run_id
-               LEFT JOIN identity_outcome AS r
-                 ON r.track_id = t.id AND r.crop_revision = t.current_crop_revision
-                 AND r.model_identity = coalesce(j.active_reid_models ->> t.object_class,
-                                                 j.active_reid_models ->> '*', j.active_reid_model_identity)
-               WHERE t.current_crop_revision IS NOT NULL AND t.tracking_run_id = ANY(%s)
-               GROUP BY t.tracking_run_id""",
-            (sorted(CLASS_FAMILIES), sorted(CLASS_FAMILIES), job_ids),
+            """SELECT a.run_id AS job_id,
+                      count(*) FILTER (WHERE r.status IS NULL OR r.status='pending') AS pending,
+                      count(*) FILTER (WHERE r.status='succeeded') AS searchable,
+                      count(*) FILTER (WHERE r.status='failed') AS failed,
+                      count(*) FILTER (WHERE r.status='skipped') AS skipped
+               FROM track_appearance a
+               LEFT JOIN track_reid r USING (run_id, track_key, crop_revision, crop_path, crop_px)
+               WHERE a.run_id=ANY(%s) GROUP BY a.run_id""", (job_ids,),
         ).fetchall()
 
 
@@ -204,7 +195,7 @@ class Database:
             elif schema["active"] != self.schema:
                 # Never run unqualified table DDL in public if the target lacks USAGE.
                 raise psycopg.errors.InsufficientPrivilege("The configured ReID schema is not accessible.")
-            connection.execute(files("reid_pipeline").joinpath("schema.sql").read_text(encoding="utf-8"))
+            install_schema(connection, self.schema)
 
     @contextmanager
     def own_runtime(self):
@@ -219,13 +210,13 @@ class Database:
     @staticmethod
     def recover(connection):
         # Only run after acquiring the exclusive runtime lock.
-        connection.execute("""UPDATE import_job SET state='queued', updated_at=now()
-                              WHERE state='indexing' AND NOT recording_indexed""")
+        connection.execute("""UPDATE recording_imports SET state='queued', updated_at=now()
+                              WHERE state='indexing' AND NOT completed""")
 
     def retry(self, job_id):
         with self.connect() as connection:
             return connection.execute(
-                """UPDATE import_job SET state=CASE WHEN recording_indexed THEN 'embedding' ELSE 'queued' END,
+                """UPDATE recording_imports SET state=CASE WHEN completed THEN 'embedding' ELSE 'queued' END,
                           claim_generation=claim_generation+1, failure_code=NULL, failure_message=NULL, updated_at=now()
                    WHERE id=%s AND state IN ('incomplete','stopped')
                    RETURNING id AS job_id, state""", (job_id,),
@@ -233,40 +224,55 @@ class Database:
 
     def register(self, recording, job_id, pipeline_identity, models=None):
         span = file_span(recording["source_key"]) or file_span(recording.get("filename") or "")
-        recording = {**recording, "capture_start": span[0] if span else None}
+        recording = {**recording, "run": job_id, "capture_start": span[0] if span else None}
         with self.connect() as connection, connection.transaction():
             connection.execute(
-                """INSERT INTO recording (id, source_key, storage_key, content_identity, recorded_start, duration_sec, capture_start)
-                   VALUES (%(id)s, %(source_key)s, %(storage_key)s, %(content_identity)s, %(recorded_start)s,
-                           %(duration_sec)s, %(capture_start)s)""",
-                recording,
+                """INSERT INTO stream_runs (run_id, stream_id, url, is_file, recording_id, content_identity,
+                                            recorded_start, duration_sec, capture_start, width, height, fps)
+                   VALUES (%(run)s, %(source_key)s, %(storage_key)s, true, %(id)s, %(content_identity)s,
+                           %(recorded_start)s, %(duration_sec)s, %(capture_start)s, %(width)s, %(height)s, %(fps)s)""",
+                {"width": None, "height": None, "fps": None, **recording},
             )
             connection.execute(
-                "INSERT INTO import_job (id, recording_id, pipeline_identity, active_reid_models) VALUES (%s, %s, %s, %s)",
-                (job_id, recording["id"], Jsonb(pipeline_identity), Jsonb(models) if models is not None else None),
+                """INSERT INTO recording_imports (id, source_id, pipeline_key, active_reid_models)
+                   VALUES (%s, %s, %s, %s)""",
+                (job_id, str(job_id), json.dumps(pipeline_identity, sort_keys=True), Jsonb(models) if models else None),
             )
+            connection.execute(
+                """INSERT INTO recording_times (source_id,start_utc,end_utc,provenance,frame_clock)
+                   SELECT run_id::text, recorded_start, recorded_start + duration_sec * interval '1 second',
+                          'operator', true FROM stream_runs
+                   WHERE run_id=%s AND recorded_start IS NOT NULL AND duration_sec > 0""", (job_id,),
+            )
+            if "bytes" in recording:
+                connection.execute(
+                    """INSERT INTO indexed_files (path,bytes,mtime,stream_id,run_id,seconds)
+                       VALUES (%(storage_key)s,%(bytes)s,%(mtime)s,%(source_key)s,%(run)s,%(duration_sec)s)""",
+                    recording,
+                )
 
     @staticmethod
     def claim(connection):
         return connection.execute(
             """WITH queued AS (
-                 SELECT id FROM import_job WHERE state = 'queued'
+                 SELECT id FROM recording_imports WHERE state = 'queued'
                  ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
                ), claimed AS (
-                 UPDATE import_job AS job
+                 UPDATE recording_imports AS job
                  SET state = 'indexing', updated_at = now(), claim_generation = claim_generation + 1,
                      failure_code = null, failure_message = null
                  FROM queued WHERE job.id = queued.id RETURNING job.*
                )
-               SELECT c.*, r.source_key, r.storage_key, r.content_identity, r.recorded_start, r.duration_sec, cp.state AS checkpoint
-               FROM claimed AS c JOIN recording AS r ON r.id = c.recording_id
-               LEFT JOIN recording_checkpoint AS cp ON cp.job_id = c.id"""
+               SELECT c.*, c.pipeline_key::jsonb AS pipeline_identity, c.resume_state AS checkpoint,
+                      r.recording_id, r.stream_id AS source_key, r.url AS storage_key, r.content_identity,
+                      r.recorded_start, r.duration_sec
+               FROM claimed AS c JOIN stream_runs AS r ON r.run_id = c.id"""
         ).fetchone()
 
     @staticmethod
     def require_claim(connection, job):
         valid = connection.execute(
-            """SELECT id FROM import_job WHERE id = %s AND claim_generation = %s AND state = 'indexing'
+            """SELECT id FROM recording_imports WHERE id = %s AND claim_generation = %s AND state = 'indexing'
                FOR UPDATE""",
             (job["id"], job["claim_generation"]),
         ).fetchone()
@@ -276,41 +282,51 @@ class Database:
     def save_window(self, connection, job, window: Window, tracks: list[Track], checkpoint: dict):
         with connection.transaction():
             self.require_claim(connection, job)
-            previous = connection.execute(
-                "SELECT sequence FROM recording_checkpoint WHERE job_id = %s", (job["id"],)
-            ).fetchone()
-            expected = (previous["sequence"] if previous else 0) + 1
-            if window.sequence != expected or checkpoint["sequence"] != expected:
+            updated = connection.execute(
+                """UPDATE recording_imports SET checkpoint_seq=%s, checkpoint_end=%s, resume_state=%s,
+                          updated_at=now() WHERE id=%s AND checkpoint_seq=%s""",
+                (window.sequence, checkpoint["offset"], Jsonb(checkpoint), job["id"], window.sequence-1),
+            )
+            if updated.rowcount != 1 or checkpoint["sequence"] != window.sequence:
                 raise ClaimLost("The checkpoint boundary is not contiguous.")
             self.evidence.publish(connection, job, tracks)
+            meta = window.metadata
             connection.execute(
-                """INSERT INTO clip_window (recording_id, job_id, window_sequence, start_sec, end_sec, detection_metadata,
-                                          wall_ts, scene_model, scene_vector)
-                   VALUES (%s, %s, %s, %s, %s, %s, now(), %s, %s::halfvec)""",
-                (job["recording_id"], job["id"], window.sequence, window.start, window.end, Jsonb(window.metadata),
-                 window.scene_model, json.dumps(window.scene_vector, allow_nan=False) if window.scene_vector else None),
+                """WITH clip AS (
+                     INSERT INTO clip_vectors (run_id, stream_id, wall_ts, stream_ts, clip_start, clip_end, media_ts,
+                                               window_sequence, model_id, embedding, recorded_at, capture_ts)
+                     SELECT run_id, stream_id, now(), %s, %s, %s, %s, %s, %s, %s::vector,
+                            recorded_start + %s * interval '1 second', capture_start + %s * interval '1 second'
+                     FROM stream_runs WHERE run_id=%s RETURNING id, run_id, stream_id, wall_ts
+                   )
+                   INSERT INTO clip_cv (clip_id,run_id,stream_id,wall_ts,counts,classes,zones,track_ids,model_id,
+                                        detect_fps,detection_metadata)
+                   SELECT id, run_id, stream_id, wall_ts, %s, %s, %s, %s, %s, %s, %s FROM clip""",
+                (window.start, window.start, window.end, window.start, window.sequence, window.scene_model,
+                 json.dumps(window.scene_vector, allow_nan=False) if window.scene_vector else None,
+                 window.start, window.start, job["id"], Jsonb(meta.get("confirmed_tracks_by_class", {})),
+                 meta.get("classes", []), Jsonb(meta.get("zone_counts", {})), meta.get("track_ids", []),
+                 meta.get("detector", {}).get("artifact", "unknown"), meta.get("detect_fps", 2), Jsonb(meta)),
             )
-            connection.execute(
-                """INSERT INTO recording_checkpoint (job_id, sequence, offset_sec, state)
-                   VALUES (%s, %s, %s, %s) ON CONFLICT (job_id) DO UPDATE
-                   SET sequence = EXCLUDED.sequence, offset_sec = EXCLUDED.offset_sec, state = EXCLUDED.state""",
-                (job["id"], expected, checkpoint["offset"], Jsonb(checkpoint)),
-            )
-            connection.execute("UPDATE import_job SET updated_at = now() WHERE id = %s", (job["id"],))
+            connection.execute("UPDATE indexed_files SET windows=%s, rows_written=%s WHERE run_id=%s",
+                               (window.sequence, window.sequence, job["id"]))
 
     def finish_index(self, connection, job):
         with connection.transaction():
             self.require_claim(connection, job)
             connection.execute(
-                """UPDATE import_job SET state = 'embedding', recording_indexed = true, updated_at = now()
+                """UPDATE recording_imports SET state='embedding', completed=true, completed_at=now(), updated_at=now()
                    WHERE id = %s""",
                 (job["id"],),
             )
 
+            connection.execute("UPDATE indexed_files SET status='indexed', indexed_at=now() WHERE run_id=%s",
+                               (job["id"],))
+
     @staticmethod
     def flag_incomplete(connection, job, code, reason, *, active_state="indexing"):
         connection.execute(
-            """UPDATE import_job SET state = 'incomplete', failure_code = %s, failure_message = %s, updated_at = now()
+            """UPDATE recording_imports SET state = 'incomplete', failure_code = %s, failure_message = %s, updated_at = now()
                WHERE id = %s AND claim_generation = %s AND state = %s""",
             (code, reason, job["id"], job["claim_generation"], active_state),
         )
@@ -318,8 +334,8 @@ class Database:
     @staticmethod
     def next_identity_job(connection):
         return connection.execute(
-            """SELECT id, claim_generation FROM import_job
-               WHERE state = 'embedding' AND recording_indexed
+            """SELECT id, claim_generation FROM recording_imports
+               WHERE state = 'embedding' AND completed
                ORDER BY created_at, id LIMIT 1"""
         ).fetchone()
 
@@ -327,8 +343,8 @@ class Database:
     def activate_identity_models(connection, job, identities):
         with connection.transaction():
             result = connection.execute(
-                """UPDATE import_job SET active_reid_models = %s
-                   WHERE id = %s AND claim_generation = %s AND state = 'embedding' AND recording_indexed
+                """UPDATE recording_imports SET active_reid_models = %s
+                   WHERE id = %s AND claim_generation = %s AND state = 'embedding' AND completed
                      AND (active_reid_models IS NULL OR active_reid_models = %s)""",
                 (Jsonb(identities), job["id"], job["claim_generation"], Jsonb(identities)),
             )
@@ -336,19 +352,19 @@ class Database:
                 return False
             # Retry once on entry to post-index work, never inside the batch loop.
             connection.execute(
-                """UPDATE identity_outcome o SET state = 'pending', failure_code = NULL
-                   FROM track t JOIN import_job j ON j.id = t.tracking_run_id
-                   WHERE j.id = %s AND o.track_id = t.id AND o.crop_revision = t.current_crop_revision
-                     AND o.model_identity = (j.active_reid_models ->> t.object_class)
-                     AND o.state = 'failed'""",
-                (job["id"],),
+                """UPDATE track_reid r SET status='pending', error_code=NULL, error_detail=NULL,
+                          model_id=NULL, checkpoint_sha256=NULL, preprocess_version=NULL, embedded_at=NULL
+                   FROM track_appearance a
+                   WHERE r.run_id=%s AND r.status='failed' AND
+                   (a.run_id,a.track_key,a.crop_revision,a.crop_path,a.crop_px) =
+                   (r.run_id,r.track_key,r.crop_revision,r.crop_path,r.crop_px)""", (job["id"],),
             )
             return True
 
     def finalize(self, connection, job):
         with connection.transaction():
             receipt = connection.execute(
-                """SELECT recording_indexed, active_reid_models FROM import_job
+                """SELECT completed, active_reid_models FROM recording_imports
                    WHERE id = %s AND claim_generation = %s AND state = 'embedding' FOR UPDATE""",
                 (job["id"], job["claim_generation"]),
             ).fetchone()
@@ -356,7 +372,7 @@ class Database:
                 return
             counts = self.evidence.counts(connection, [job["id"]])
             totals = counts[0] if counts else {"pending": 0, "failed": 0}
-            if not receipt["recording_indexed"]:
+            if not receipt["completed"]:
                 issue = ("recording_pending", "Recording indexing has not finished.")
             elif not receipt["active_reid_models"]:
                 issue = ("reid_unavailable", "The job has no active identity models.")
@@ -367,7 +383,7 @@ class Database:
             else:
                 issue = None
             connection.execute(
-                """UPDATE import_job SET state = %s, failure_code = %s, failure_message = %s, updated_at = now()
+                """UPDATE recording_imports SET state = %s, failure_code = %s, failure_message = %s, updated_at = now()
                    WHERE id = %s""",
                 ("incomplete" if issue else "complete", *(issue or (None, None)), job["id"]),
             )
@@ -376,11 +392,10 @@ class Database:
         with self.connect() as connection, connection.transaction():
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             jobs = connection.execute(
-                """SELECT j.id AS job_id, j.recording_id, j.state, j.recording_indexed, j.failure_code,
-                          j.failure_message, j.updated_at, r.source_key, r.recorded_start, r.duration_sec,
-                          cp.offset_sec AS last_committed_offset
-                   FROM import_job AS j JOIN recording AS r ON r.id = j.recording_id
-                   LEFT JOIN recording_checkpoint AS cp ON cp.job_id = j.id
+                """SELECT j.id AS job_id, r.recording_id, j.state, j.completed AS recording_indexed, j.failure_code,
+                          j.failure_message, j.updated_at, r.stream_id AS source_key, r.recorded_start, r.duration_sec,
+                          j.checkpoint_end AS last_committed_offset
+                   FROM recording_imports AS j JOIN stream_runs AS r ON r.run_id = j.id
                    WHERE (%s::uuid IS NULL OR j.id = %s)
                    ORDER BY j.created_at DESC, j.id DESC LIMIT %s""",
                 (job_id, job_id, limit),

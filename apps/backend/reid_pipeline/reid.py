@@ -26,6 +26,11 @@ class ModelIdentity:
     key: str
     checkpoint: str
     preprocess: str
+    model_id: str | None = None
+
+    @property
+    def stored_id(self):
+        return self.model_id or self.key
 
 
 UNSUPPORTED = ModelIdentity("unsupported", "unsupported-class-v1", "none", "none")
@@ -99,7 +104,7 @@ class ReidEncoder:
                 raise ValueError("ReID artifact digest mismatch")
             key = hashlib.sha256(json.dumps([family, version, artifact, checkpoint, preprocess, size, DIMENSION])
                                  .encode("utf-8")).hexdigest()
-            identity = ModelIdentity(family, key, checkpoint, preprocess)
+            identity = ModelIdentity(family, key, checkpoint, preprocess, f"{family}-sbs-r50-ibn-{artifact[:16]}")
             module = self.torch.jit.load(str(path), map_location="cpu").to(self.device).eval()
             with self.torch.inference_mode():
                 sample = self.torch.full((1, 3, *size), 128.0, dtype=self.torch.float32, device=self.device)

@@ -124,7 +124,7 @@ def test_TC5_failed_detection_leaves_last_contiguous_receipt(database, tmp_path)
         ingestion.worker.process_claim(connection, job)
         job_status = database.progress(job_id)[0]
         windows = connection.execute(
-            "SELECT window_sequence, detection_metadata FROM clip_window WHERE job_id = %s", (job_id,),
+            "SELECT window_sequence, detection_metadata FROM clip_vectors v JOIN clip_cv c ON c.clip_id=v.id WHERE v.run_id=%s", (job_id,),
         ).fetchall()
     assert job_status["state"] == "incomplete"
     assert job_status["failure"]["code"] == "recording_index_failed"
@@ -148,12 +148,12 @@ def test_TC6_retired_track_retains_largest_source_crop_and_offset(database, tmp_
         job = database.claim(connection)
         ingestion.worker.process_claim(connection, job)
         crops = connection.execute(
-            """SELECT c.snapshot_key, c.area_pixels, c.height_px, c.media_offset_sec, t.current_crop_revision
-               FROM track AS t JOIN track_crop AS c ON t.id = c.track_id WHERE t.tracking_run_id = %s""",
+            """SELECT crop_path AS snapshot_key, area_pixels, crop_px AS height_px, media_ts AS media_offset_sec,
+                      crop_revision AS current_crop_revision FROM track_appearance WHERE run_id=%s""",
             (job_id,),
         ).fetchall()
         checkpoint = connection.execute(
-            "SELECT state FROM recording_checkpoint WHERE job_id = %s", (job_id,)
+            "SELECT resume_state AS state FROM recording_imports WHERE id=%s", (job_id,)
         ).fetchone()["state"]
     assert not checkpoint["tracker"]["tracks"]
     assert len(crops) == 1
@@ -196,6 +196,6 @@ def test_TC11_admitted_recording_and_job_use_project_owned_state(database, tmp_p
         assert job["recorded_start"].startswith("2026-12-21T13:00:00")
     with database.connect() as connection:
         owned = connection.execute(
-            "SELECT storage_key FROM recording WHERE id = %s", (accepted["recording_id"],)
+            "SELECT url AS storage_key FROM stream_runs WHERE recording_id=%s", (accepted["recording_id"],)
         ).fetchone()
     assert ingestion.media.resolve(owned["storage_key"]).read_bytes() == recording.read_bytes()

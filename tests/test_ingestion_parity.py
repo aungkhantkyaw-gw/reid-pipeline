@@ -98,7 +98,7 @@ def test_persist_height_even_when_area_decreases(database, tmp_path):
             for index, size in enumerate([(30, 60), (120, 60), (200, 59)], 2):
                 current = selected_crop(job, media, 1, "person", index, size)
                 database.evidence.publish(conn, job, [current])
-        rows = conn.execute("SELECT height_px, area_pixels, media_offset_sec FROM track_crop ORDER BY revision").fetchall()
+        rows = conn.execute("SELECT crop_px AS height_px, area_pixels, media_ts AS media_offset_sec FROM track_appearance").fetchall()
         assert [(r["height_px"], r["area_pixels"], r["media_offset_sec"]) for r in rows] == [
-            (50, 5000, 1), (60, 1800, 2),
+            (60, 1800, 2),
         ]

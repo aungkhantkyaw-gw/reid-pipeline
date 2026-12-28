@@ -129,19 +129,19 @@ def test_isolated_import_search_and_media(database, tmp_path, recording):
         assert vehicle["class"] == "bus"
         with database.connect() as conn:
             # A closer match with missing media must not consume the only result slot.
-            conn.execute("UPDATE identity_outcome SET vector = %s::halfvec WHERE model_family = 'person'",
+            conn.execute("UPDATE track_reid SET embedding = %s::halfvec WHERE reid_kind = 'person'",
                          (str([0, 1] + [0] * 2046),))
             import_recording("south")
             assert matches(top_k=1)[0]["source_key"] == "south"
-            conn.execute("UPDATE recording SET storage_key = 'recordings/unavailable.video' WHERE source_key = 'south'")
+            conn.execute("UPDATE stream_runs SET url = 'recordings/unavailable.video' WHERE stream_id = 'south'")
             remaining, = matches(top_k=1)
             assert remaining["source_key"] == "north" and remaining["score"] == pytest.approx(0)
-            conn.execute("UPDATE recording SET recorded_start = null")
+            conn.execute("UPDATE track_appearance SET recorded_at = null")
             assert matches()[0]["recorded_at"] is None and matches(until=instant) == []
-            conn.execute("UPDATE identity_outcome SET preprocess_version = 'other' WHERE model_family = 'vehicle'")
+            conn.execute("UPDATE track_reid SET preprocess_version = 'other' WHERE reid_kind = 'vehicle'")
             assert matches(candidate_id=1) == []
             assert client.get(vehicle["snapshot_url"]).status_code == 410
-            conn.execute("UPDATE track SET current_crop_revision = null WHERE object_class = 'person'")
+            conn.execute("UPDATE track_appearance SET crop_revision=crop_revision+1 WHERE class='person'")
             assert matches() == []
             assert client.get(hit["excerpt_url"]).status_code == 410
 
@@ -152,12 +152,12 @@ class SceneFixture:
     def clip(self, frames):
         assert current_thread().name == "recording-worker"
         assert len(frames) == 8
-        return [0.0, 1.0]
+        return [0.0, 1.0] + [0.0] * 766
 
     def text(self, text):
         assert current_thread().name == "recording-worker"
         assert text == "street"
-        return [0.0, 1.0]
+        return [0.0, 1.0] + [0.0] * 766
 
 
 @pytest.mark.integration
@@ -194,8 +194,9 @@ def test_scene_import_source_routes_cache_and_retry(database, tmp_path, recordin
         assert client.post("/v1/imports/" + job + "/retry").status_code == 409
         assert sorted(p.name for p in (ingestion.media.root / "crops" / job).iterdir()) == ["1.jpg", "2.jpg"]
         with database.connect() as conn:
-            assert conn.execute("SELECT scene_model FROM clip_window").fetchone()["scene_model"] == SceneFixture.key
+            assert conn.execute("SELECT model_id AS scene_model FROM clip_vectors").fetchone()["scene_model"] == SceneFixture.key
         assert client.post("/v1/stream-groups", json={"name": "yard", "members": ["west"]}).is_success
+        assert client.get("/v1/stream-groups").json() == [{"name": "yard", "members": ["west"]}]
         route = "/search/reid-images"
         files = {"image": ("query.png", photo())}
         assert client.post(route, files=[*files.items(), *files.items()]).status_code == 400
@@ -224,7 +225,7 @@ def test_scene_import_source_routes_cache_and_retry(database, tmp_path, recordin
         assert client.post("/search/reid", json={**req, "stream_groups": ["unknown"]}).status_code == 422
         assert restarted.search(SearchRequest(**req, ranking_order="scene_first"))["matches"][0]["match_id"] == hit["id"]
         with database.connect() as conn:
-            conn.execute("UPDATE clip_window SET scene_model='unrelated'")
+            conn.execute("UPDATE clip_vectors SET model_id='unrelated'")
             assert not restarted.search(SearchRequest(**req, ranking_order="scene_first"))["matches"]
             assert restarted.search(SearchRequest(**req))["matches"]
             conn.execute("UPDATE reid_query_references SET expires_at = now() - interval '1 minute'")

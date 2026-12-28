@@ -3,14 +3,14 @@ import json
 import os
 from pathlib import Path
 from threading import Event
-from uuid import uuid4
+from uuid import uuid4, uuid5
 
 import numpy as np
 from PIL import Image
 import psycopg
 import pytest
 
-from reid_pipeline.database import Window, track_identity
+from reid_pipeline.database import Window
 from reid_pipeline.identity_work import IdentityIndexer
 from reid_pipeline.ingest import RecordingWorker
 from reid_pipeline.media import MediaStore
@@ -51,7 +51,7 @@ def selected_crop(job, media, track_key, label, offset, size=(24, 16), color=(30
     image.save(stream, "JPEG")
     # Legacy immutable files remain readable alongside new run-scoped snapshots.
     from hashlib import sha256
-    key = f"crops/{track_identity(job['id'], track_key)}/{sha256(stream.getvalue()).hexdigest()}.jpg"
+    key = f"crops/{uuid5(job['id'], str(track_key))}/{sha256(stream.getvalue()).hexdigest()}.jpg"
     path = media.resolve(key)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(stream.getvalue())
@@ -81,10 +81,10 @@ def test_reenter_embedding_only_retries_failed_current_crops(database, tmp_path)
     media = MediaStore(tmp_path)
     worker = IdentityIndexer(database, media, StoredCropEncoder())
     with database.connect() as connection:
-        job, _ = indexed_job(database, connection, media, [(1, "person", 1), (2, "person", 2), (3, "person", 3)])
+        job, initial = indexed_job(database, connection, media, [(1, "person", 1), (2, "person", 2), (3, "person", 3)])
         assert worker.prepare(connection, job)
         for key in (1, 2):
-            failed = IdentityResult((track_identity(job["id"], key), 1), PERSON, "failed", failure="crop_unavailable")
+            failed = IdentityResult((key, 1, initial[key-1].best.key), PERSON, "failed", failure="crop_unavailable")
             assert database.evidence.save_outcome(connection, job, failed)
         assert worker.embed_batch(connection, job, Event())
         with connection.transaction():
@@ -92,11 +92,11 @@ def test_reenter_embedding_only_retries_failed_current_crops(database, tmp_path)
         assert worker.prepare(connection, job)
         assert worker.embed_batch(connection, job, Event())
         rows = connection.execute(
-            """SELECT track_key, crop_revision, state FROM identity_outcome o JOIN track t ON o.track_id = t.id
+            """SELECT track_key, crop_revision, status AS state FROM track_reid
                ORDER BY track_key, crop_revision"""
         ).fetchall()
         assert [(r["track_key"], r["crop_revision"], r["state"]) for r in rows] == [
-            (1, 1, "succeeded"), (2, 1, "failed"), (2, 2, "succeeded"), (3, 1, "succeeded"),
+            (1, 1, "succeeded"), (2, 2, "succeeded"), (3, 1, "succeeded"),
         ]
 
 
@@ -111,9 +111,9 @@ def test_TC12_reject_an_embedding_for_a_superseded_crop(database, tmp_path):
         newer = selected_crop(job, media, 1, "person", 18, (48, 32))
         with database.connect() as publisher, publisher.transaction():
             database.evidence.publish(publisher, job, [newer])
-        result = IdentityResult((original["track_id"], original["revision"]), PERSON, "succeeded", VECTOR)
+        result = IdentityResult((original["track_key"], original["revision"], original["snapshot_key"]), PERSON, "succeeded", VECTOR)
         assert database.evidence.save_outcome(connection, job, result) is False
-        assert connection.execute("SELECT count(*) AS n FROM identity_outcome").fetchone()["n"] == 0
+        assert connection.execute("SELECT count(*) AS n FROM track_reid WHERE embedding IS NOT NULL").fetchone()["n"] == 0
         pending = database.evidence.pending(connection, job["id"], 4)
         assert [(row["revision"], row["snapshot_key"]) for row in pending] == [(2, newer.best.key)]
         assert database.progress(job["id"])[0]["counts"] == {"pending": 1, "searchable": 0, "failed": 0, "skipped": 0}
@@ -127,7 +127,7 @@ def test_TC13_keep_an_import_incomplete_with_a_pending_crop(database, tmp_path):
         job, _ = indexed_job(database, connection, media, [(key, "person", key) for key in range(1, 5)])
         assert worker.prepare(connection, job)
         for crop in database.evidence.pending(connection, job["id"], 3):
-            result = IdentityResult((crop["track_id"], crop["revision"]), PERSON, "succeeded", VECTOR)
+            result = IdentityResult((crop["track_key"], crop["revision"], crop["snapshot_key"]), PERSON, "succeeded", VECTOR)
             assert database.evidence.save_outcome(connection, job, result)
         database.finalize(connection, job)
     receipt = database.progress(job["id"])[0]
@@ -179,8 +179,9 @@ def test_TC14_verify_the_direct_resize_person_and_vehicle_model_contracts(databa
                 reference_inputs.append(IdentityInput(f"candidate-{track.key}", track.label, image.convert("RGB")))
         assert worker.embed_batch(connection, job, Event())
         rows = connection.execute(
-            """SELECT object_class, model_family, model_identity, checkpoint_identity, preprocess_version,
-                      vector::text AS vector FROM identity_outcome JOIN track ON track.id = track_id"""
+            """SELECT class AS object_class, reid_kind AS model_family, model_id AS model_identity,
+                      checkpoint_sha256 AS checkpoint_identity, preprocess_version, embedding::text AS vector
+               FROM track_reid JOIN track_appearance USING (run_id, track_key)"""
         ).fetchall()
 
     query_vectors = encoder.vectorize(reference_inputs, Event())
@@ -193,11 +194,12 @@ def test_TC14_verify_the_direct_resize_person_and_vehicle_model_contracts(databa
         expected = np.asarray(item.rgb.resize(expected_size[::-1], Image.Resampling.BICUBIC)).transpose(2, 0, 1)
         np.testing.assert_array_equal(packed[0][0], expected)
         np.testing.assert_array_equal(packed[0], packed[1])
+        assert query.model.stored_id == f"{family}-sbs-r50-ibn-{pins[family]['artifact_sha256'][:16]}"
         row = next(row for row in rows if row["object_class"] == item.label)
         assert query.key == item.key
         assert query.state == "succeeded"
         assert (row["model_family"], row["model_identity"], row["checkpoint_identity"], row["preprocess_version"]) == (
-            family, query.model.key, pins[family]["checkpoint_sha256"], pins[family]["preprocess_version"],
+            family, query.model.stored_id, pins[family]["checkpoint_sha256"], pins[family]["preprocess_version"],
         )
         assert len(query.vector) == 2048 and np.linalg.norm(query.vector) == pytest.approx(1, abs=1e-5)
         assert np.linalg.norm(stored_vector(row)) == pytest.approx(1, abs=1e-3)
@@ -215,12 +217,12 @@ def test_TC15_keep_a_prior_crop_and_outcome_if_a_new_publication_fails(database,
         new = selected_crop(job, media, 1, "person", 18, (48, 32), (189, 52, 4))
         assert new.best.key != evidence[0].best.key and media.resolve(new.best.key).exists()
         with pytest.raises(psycopg.errors.CheckViolation), connection.transaction():
-            connection.execute("UPDATE import_job SET state = 'indexing' WHERE id = %s", (job["id"],))
+            connection.execute("UPDATE recording_imports SET state = 'indexing' WHERE id = %s", (job["id"],))
             database.save_window(connection, job, Window(2, 24, 24, {}), [new], {"sequence": 2, "offset": 27})
         row = connection.execute(
-            """SELECT c.revision, c.snapshot_key, c.media_offset_sec, r.vector::text AS vector
-               FROM track t JOIN track_crop c ON t.id = c.track_id AND t.current_crop_revision = c.revision
-               JOIN identity_outcome r ON r.track_id = c.track_id AND r.crop_revision = c.revision"""
+            """SELECT c.crop_revision AS revision, c.crop_path AS snapshot_key, c.media_ts AS media_offset_sec,
+                      r.embedding::text AS vector FROM track_appearance c
+               JOIN track_reid r USING (run_id,track_key,crop_revision,crop_path)"""
         ).fetchone()
         assert row["revision"] == 1 and row["media_offset_sec"] == 12
         assert row["snapshot_key"] == evidence[0].best.key and media.resolve(row["snapshot_key"]).is_file()
@@ -246,13 +248,14 @@ def test_TC16_finish_current_outcome_rows_and_skip_unsupported_crops(database, t
                 np.testing.assert_array_equal(encoder.seen[track.label], np.asarray(exact.convert("RGB")))
         assert "bicycle" not in encoder.seen
         rows = connection.execute(
-            """SELECT object_class, model_family, state, vector::text AS vector, failure_code
-               FROM identity_outcome JOIN track ON track.id = track_id ORDER BY track_key"""
+            """SELECT class AS object_class, reid_kind AS model_family, status AS state,
+                      embedding::text AS vector, error_code AS failure_code
+               FROM track_reid JOIN track_appearance USING(run_id,track_key) ORDER BY track_key"""
         ).fetchall()
         assert [(row["object_class"], row["model_family"], row["state"]) for row in rows] == [
             ("person", "person", "succeeded"),
             ("truck", "vehicle", "succeeded"),
-            ("bicycle", "unsupported", "skipped"),
+            ("bicycle", None, "skipped"),
         ]
         assert stored_vector(rows[0]) == stored_vector(rows[1]) == VECTOR
         assert rows[2]["vector"] is None and rows[2]["failure_code"] == "unsupported_class"
@@ -304,5 +307,5 @@ def test_one_jpeg_per_run_and_track_survives_rollback_and_publication_failure(da
         assert list(path.parent.iterdir()) == [path]
         with Image.open(path) as crop:
             assert crop.size == (12, 25)
-        assert conn.execute("SELECT current_crop_revision FROM track").fetchone()["current_crop_revision"] == 2
+        assert conn.execute("SELECT crop_revision AS current_crop_revision FROM track_appearance").fetchone()["current_crop_revision"] == 2
         assert conn.execute("SELECT * FROM crop_publication").fetchall() == []

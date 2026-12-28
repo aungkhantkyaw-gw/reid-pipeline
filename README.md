@@ -18,7 +18,27 @@ $env:REID_SCENE_MODEL = 'D:\models\Cosmos-Embed1-448p'
 
 Use the actual snapshot folder containing `config.json`, model weights, tokenizer and code. The default `auto` checks the local Hugging Face cache offline and keeps photo search available if Cosmos cannot load. An explicit path makes model loading required. Use `off` to disable the scene branch. Start the backend as usual and check `GET /v1/capabilities` after startup. When `scene.available` is true, import recordings to populate scene vectors. Older runs retain photo search. Scene-first search requires covered clips produced with the active model. Reimport existing footage for that coverage.
 
-The app adds columns and tables to its existing schema on startup. Uploaded search photos and derived vectors now persist in PostgreSQL for up to 24 hours after the most recent upload of the same image, subject to a shared 1 GB limit. Configure `REID_REFERENCE_TTL` in seconds and `REID_REFERENCE_MAX_BYTES` in bytes. Disposable MP4 previews use up to 512 MiB under `data/thumbnails/playback` in normal operation.
+Uploaded search photos and derived vectors now persist in PostgreSQL for up to 24 hours after the most recent upload of the same image, subject to a shared 1 GB limit. Configure `REID_REFERENCE_TTL` in seconds and `REID_REFERENCE_MAX_BYTES` in bytes. Disposable MP4 previews use up to 512 MiB under `data/thumbnails/playback` in normal operation.
+
+## Upgrade the recording and ReID tables
+
+The backend installs the [recorded-file schema](docs/reid-isolation.md#postgresql-storage) in the **standalone** `reid_pipeline` database. Keep the Semantic VA database separate. The `track_appearance` name is retained for best-crop metadata. The only object embedding lives in `track_reid.embedding`.
+
+1. Stop the previous worker. Back up an existing library before deployment. Keep the same media root, manifests and schema owner.
+2. Deploy the updated project including both SQL files in `apps/backend/reid_pipeline`. For a packaged installation, reinstall the updated package. Use the existing backend launch command below.
+3. Once the worker initializes, check `GET /v1/capabilities` and `GET /v1/imports`. The first startup migrates the original seven-table layout or the later layout with references, groups and staged crops in one transaction. No manual reset or reimport is required for compatible ReID data.
+
+The upgrade moves current crop metadata, compatible results, pending writes, checkpoints, groups and clip metadata into the new layout. Populated legacy libraries retain their original tables under `legacy_*` for audit, including superseded revisions. Allow extra database space for that copy. An empty library retains no legacy tables. Existing query references keep their table. New imports populate file size and modification data in `indexed_files`. Old file metadata that was never measured is not fabricated. Media files stay at their existing paths.
+
+To check that current crops and embeddings align in pgAdmin, run this in `reid_pipeline`. The expected count is zero.
+
+```sql
+SELECT count(*) AS mismatched_crops
+FROM reid_pipeline.track_appearance a
+LEFT JOIN reid_pipeline.track_reid r
+  USING (run_id, track_key, crop_revision, crop_path, crop_px)
+WHERE r.run_id IS NULL;
+```
 
 ## Local Docker database and pgAdmin
 

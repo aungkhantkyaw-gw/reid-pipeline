@@ -10,22 +10,26 @@ MAX_RESULTS_SCANNED = 500
 
 # Use the same current crop and model checks for ranking and opening a match.
 CURRENT = """
-    FROM track t
-    JOIN import_job j ON j.id = t.tracking_run_id AND j.recording_id = t.recording_id
-    JOIN recording r ON r.id = j.recording_id
-    JOIN track_crop c ON c.track_id = t.id AND c.revision = t.current_crop_revision
-    JOIN identity_outcome o ON o.track_id = t.id AND o.crop_revision = c.revision
-      AND o.model_identity = (j.active_reid_models ->> t.object_class)
-    WHERE j.recording_indexed AND o.state = 'succeeded' AND o.vector IS NOT NULL
-      AND o.model_identity = %(model)s AND o.model_family = %(family)s
-      AND o.checkpoint_identity = %(checkpoint)s AND o.preprocess_version = %(preprocess)s
-      AND t.object_class = ANY(%(classes)s)
+    FROM track_reid tr
+    JOIN track_appearance ta USING (run_id, track_key)
+    JOIN stream_runs sr ON sr.run_id = ta.run_id AND sr.stream_id = ta.stream_id
+    WHERE tr.status = 'succeeded' AND tr.embedding IS NOT NULL
+      AND tr.crop_revision = ta.crop_revision AND tr.crop_path = ta.crop_path AND tr.crop_px = ta.crop_px
+      AND sr.is_file AND ta.media_ts >= 0 AND ta.media_ts < 'Infinity'::double precision
+      AND tr.model_id IN (%(model)s, %(legacy_id)s) AND tr.reid_kind = %(family)s
+      AND tr.checkpoint_sha256 = %(checkpoint)s AND tr.preprocess_version = %(preprocess)s
+      AND ta.class = ANY(%(classes)s)
+      AND EXISTS (SELECT 1 FROM recording_imports j WHERE j.id=tr.run_id AND j.completed
+                  AND %(legacy_id)s = (j.active_reid_models ->> ta.class))
 """
-OCCURRENCE = "(r.recorded_start + c.media_offset_sec * interval '1 second')"
+GROUPS = """
+    SELECT name, ARRAY(SELECT stream_id FROM stream_group_streams
+                       WHERE group_id=g.id ORDER BY stream_id) AS members FROM stream_groups g
+"""
 
 
 def model_params(model):
-    return dict(model=model.key, family=model.family, checkpoint=model.checkpoint, preprocess=model.preprocess,
+    return dict(model=model.stored_id, legacy_id=model.key, family=model.family, checkpoint=model.checkpoint, preprocess=model.preprocess,
                 classes=[label for label, family in CLASS_FAMILIES.items() if family == model.family])
 
 
@@ -76,7 +80,7 @@ def sources(conn, req):
     selected = req.source_keys if req.source_keys is not None else req.streams or None
     if not req.stream_groups:
         return selected
-    rows = conn.execute("SELECT name, members FROM stream_groups WHERE name = ANY(%s)", (req.stream_groups,)).fetchall()
+    rows = conn.execute(GROUPS + " WHERE name = ANY(%s)", (req.stream_groups,)).fetchall()
     if set(req.stream_groups) != {r["name"] for r in rows}:
         raise SearchError(422, "invalid_group", "Unknown stream group.")
     members = {s for row in rows for s in row["members"]}
@@ -92,32 +96,32 @@ def ranked_rows(conn, req, result, limit, scene=None):
     since, until = time_bounds(req)
     params = dict(model_params(result.model), vector=json.dumps(result.vector, allow_nan=False),
                   sources=sources(conn, req), since=since, until=until, limit=limit)
-    track_clock = {"recorded": OCCURRENCE, "ingest": "c.best_ts",
-                   "capture": "(r.capture_start + c.media_offset_sec * interval '1 second')"}[req.clock]
+    track_clock = {"recorded": "ta.recorded_at", "ingest": "ta.best_ts",
+                   "capture": "(sr.capture_start + ta.media_ts * interval '1 second')"}[req.clock]
     eligible = f"""
-        SELECT t.tracking_run_id AS job_id, t.track_key, c.revision, t.object_class,
-               r.source_key, c.snapshot_key, r.storage_key, c.media_offset_sec,
-               {OCCURRENCE} AS recorded_at, o.vector <=> %(vector)s::halfvec AS distance
+        SELECT tr.run_id AS job_id, tr.track_key, tr.crop_revision AS revision, ta.class AS object_class,
+               ta.stream_id AS source_key, ta.crop_path AS snapshot_key, sr.url AS storage_key,
+               ta.media_ts AS media_offset_sec, ta.recorded_at, tr.embedding <=> %(vector)s::halfvec AS distance
         {CURRENT}
-        AND (%(sources)s::text[] IS NULL OR r.source_key = ANY(%(sources)s))
+        AND (%(sources)s::text[] IS NULL OR ta.stream_id = ANY(%(sources)s))
         {bounds(track_clock, since, until)}
     """
     if scene is None:
         query = eligible + " ORDER BY distance, job_id, track_key LIMIT %(limit)s"
     else:
-        scene_clock = {"recorded": "(r.recorded_start + w.start_sec * interval '1 second')",
-                       "ingest": "w.wall_ts",
-                       "capture": "(r.capture_start + w.start_sec * interval '1 second')"}[req.clock]
+        scene_clock = {"recorded": "w.recorded_at", "ingest": "w.wall_ts", "capture": "w.capture_ts"}[req.clock]
         params.update(scene_model=scene[0], text_vector=json.dumps(scene[1], allow_nan=False))
-        covers = """w.job_id = e.job_id AND w.start_sec <= e.media_offset_sec AND w.end_sec > e.media_offset_sec"""
+        covers = """w.run_id = e.job_id AND w.stream_id=e.source_key
+                     AND coalesce(w.media_ts,w.clip_start) <= e.media_offset_sec
+                     AND coalesce(w.media_ts,w.clip_start)+(w.clip_end-w.clip_start) > e.media_offset_sec"""
         query = f"""
             WITH eligible AS ({eligible}), top_clips AS (
-                SELECT w.job_id, w.start_sec, w.end_sec
-                FROM clip_window w JOIN recording r ON r.id = w.recording_id
-                WHERE w.scene_model = %(scene_model)s AND w.scene_vector IS NOT NULL
+                SELECT w.run_id, w.stream_id, w.media_ts, w.clip_start, w.clip_end
+                FROM clip_vectors w
+                WHERE w.model_id = %(scene_model)s AND w.embedding IS NOT NULL
                   {bounds(scene_clock, since, until)}
                   AND EXISTS (SELECT 1 FROM eligible e WHERE {covers})
-                ORDER BY w.scene_vector <=> %(text_vector)s::halfvec, w.job_id, w.window_sequence
+                ORDER BY w.embedding <=> %(text_vector)s::vector, w.run_id, w.window_sequence
                 LIMIT %(limit)s
             )
             SELECT e.*, (SELECT count(*) FROM top_clips) AS clip_count FROM eligible e
@@ -130,13 +134,14 @@ def ranked_rows(conn, req, result, limit, scene=None):
 def rerank(conn, hits, scene):
     # Only clips covering the actual matched crop in the same run can vote.
     rows = conn.execute(
-        """SELECT candidate.ordinality AS idx, 1 - (clip.scene_vector <=> %s::halfvec) AS score
+        """SELECT candidate.ordinality AS idx, 1 - (clip.embedding <=> %s::vector) AS score
            FROM unnest(%s::uuid[], %s::float8[]) WITH ORDINALITY AS candidate(job_id, pos, ordinality)
            JOIN LATERAL (
-               SELECT w.scene_vector FROM clip_window w
-               WHERE w.job_id = candidate.job_id AND w.scene_model = %s AND w.scene_vector IS NOT NULL
-                 AND w.start_sec <= candidate.pos AND w.end_sec > candidate.pos
-               ORDER BY abs((w.start_sec + w.end_sec)/2 - candidate.pos), w.window_sequence LIMIT 1
+               SELECT w.embedding FROM clip_vectors w
+               WHERE w.run_id = candidate.job_id AND w.model_id = %s AND w.embedding IS NOT NULL
+                 AND coalesce(w.media_ts,w.clip_start) <= candidate.pos
+                 AND coalesce(w.media_ts,w.clip_start)+(w.clip_end-w.clip_start) > candidate.pos
+               ORDER BY abs(coalesce(w.media_ts,w.clip_start)+(w.clip_end-w.clip_start)/2 - candidate.pos), w.window_sequence LIMIT 1
            ) clip ON true""",
         (json.dumps(scene[1], allow_nan=False), [h["job_id"] for h in hits],
          [h["media_offset_sec"] for h in hits], scene[0]),

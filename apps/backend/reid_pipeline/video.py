@@ -42,6 +42,9 @@ class CapabilityError(RuntimeError):
 class VideoInfo:
     codec: str
     duration_sec: float | None
+    width: int = 0
+    height: int = 0
+    fps: float | None = None
 
 
 @dataclass(frozen=True)
@@ -64,7 +67,8 @@ def probe_video(path: Path) -> VideoInfo:
                 raise InvalidMedia("The recording lacks a usable video time base.")
             duration = stream.duration
             seconds = float(duration * stream.time_base) if duration and duration > 0 else None
-            return VideoInfo(codec, seconds)
+            return VideoInfo(codec, seconds, stream.width, stream.height,
+                             float(stream.average_rate) if stream.average_rate else None)
     except av.FFmpegError as exc:
         raise InvalidMedia("The upload could not be opened as a recording.") from exc
 
