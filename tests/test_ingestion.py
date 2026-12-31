@@ -71,8 +71,10 @@ class RecordedDetections:
         return self.observations.get(self.samples, [])
 
 
-def service(database, tmp_path, decoder, detector, configure, *, window_sec=1.5, stride_sec=1.0):
-    settings = Settings("unused-by-injected-database", tmp_path / "media", window_sec=window_sec, stride_sec=stride_sec)
+def service(database, tmp_path, decoder, detector, configure, *, window_sec=1.5, stride_sec=1.0,
+            store_raw_detections=False):
+    settings = Settings("unused-by-injected-database", tmp_path / "media", window_sec=window_sec,
+                        stride_sec=stride_sec, store_raw_detections=store_raw_detections)
     media = MediaStore(settings.media_root)
     indexer = Indexer(settings, database, media, decoder, detector)
     worker = RecordingWorker(database, indexer, configure)
@@ -135,6 +137,56 @@ def test_TC5_failed_detection_leaves_last_contiguous_receipt(database, tmp_path)
 
 
 @pytest.mark.integration
+def test_raw_detections_survive_overlap_retry_and_tail_once(database, tmp_path, recording):
+    person = Detection("person", 0.9, (0.25, 0.25, 0.75, 0.75))
+    untracked = Detection("car", 0.4, (0.0, 0.1, 0.2, 0.3))
+    # Two calls after the first checkpoint (one success and one failure) are replayed.
+    detector = RecordedDetections({i: [person, untracked] for i in range(1, 18)}, fail_on=10)
+    detector.identity = {"artifact": "test-detector"}
+    ingestion = service(database, tmp_path, FiniteFrames(15), detector, lambda: None,
+                        window_sec=3.5, stride_sec=2, store_raw_detections=True)
+    job_id = seed_job(ingestion, database, recording)
+    with database.own_runtime() as connection:
+        job = database.claim(connection)
+        assert job["pipeline_identity"]["store_raw_detections"] is True
+        ingestion.worker.process_claim(connection, job)
+        assert connection.execute("SELECT count(*) AS n FROM detections").fetchone()["n"] == 16
+        assert database.retry(job_id)
+        ingestion.worker.indexer.index(connection, database.claim(connection), Event())
+        rows = connection.execute(
+            "SELECT * FROM detections WHERE run_id=%s ORDER BY frame_ts, class", (job_id,)
+        ).fetchall()
+        assert connection.execute("SELECT count(*) AS n FROM clip_cv").fetchone()["n"] == 3
+    assert len(rows) == 30
+    for i, (car, tracked) in enumerate(zip(rows[::2], rows[1::2], strict=True)):
+        assert car["track_key"] is None
+        assert tracked["track_key"] == 1
+        assert car["wall_ts"] == tracked["wall_ts"]
+        for row, observation in ((car, untracked), (tracked, person)):
+            assert row["stream_id"] == "west" and row["model_id"] == "test-detector"
+            assert row["frame_ts"] == i * 0.5
+            assert row["recorded_at"] == job["recorded_start"] + timedelta(seconds=i * 0.5)
+            assert row["class"] == observation.label
+            assert row["score"] == pytest.approx(observation.score)
+            assert row["bbox"] == pytest.approx(observation.box)
+
+
+@pytest.mark.integration
+def test_raw_write_error_keeps_clip_and_tracks(database, tmp_path, recording, caplog):
+    person = Detection("person", 0.9, (0.25, 0.25, 0.75, 0.75))
+    detector = RecordedDetections({1: [person], 2: [person]})
+    ingestion = service(database, tmp_path, FiniteFrames(2), detector, lambda: None, store_raw_detections=True)
+    seed_job(ingestion, database, recording)
+    with database.own_runtime() as connection:
+        connection.execute("ALTER TABLE detections ADD CHECK (frame_ts = 0)")
+        ingestion.worker.indexer.index(connection, database.claim(connection), Event())
+        assert connection.execute("SELECT count(*) AS n FROM detections").fetchone()["n"] == 0
+        assert connection.execute("SELECT count(*) AS n FROM clip_cv").fetchone()["n"] == 1
+        assert connection.execute("SELECT count(*) AS n FROM tracks").fetchone()["n"] == 1
+    assert "Could not write raw detections" in caplog.text
+
+
+@pytest.mark.integration
 def test_TC6_retired_track_retains_largest_source_crop_and_offset(database, tmp_path):
     media_file = tmp_path / "stable.input"
     media_file.write_bytes(b"fixture read by the scripted decoder")
@@ -143,10 +195,12 @@ def test_TC6_retired_track_retains_largest_source_crop_and_offset(database, tmp_
         2: [Detection("person", 0.9, (0.125, 0.125, 0.875, 0.875))],
     })
     ingestion = service(database, tmp_path, FiniteFrames(15), detector, lambda: None, window_sec=7, stride_sec=6)
+    assert "store_raw_detections" not in ingestion.worker.indexer.identity()
     job_id = seed_job(ingestion, database, media_file)
     with database.own_runtime() as connection:
         job = database.claim(connection)
         ingestion.worker.process_claim(connection, job)
+        assert connection.execute("SELECT count(*) AS n FROM detections").fetchone()["n"] == 0
         crops = connection.execute(
             """SELECT crop_path AS snapshot_key, area_pixels, crop_px AS height_px, media_ts AS media_offset_sec,
                       crop_revision AS current_crop_revision FROM track_appearance WHERE run_id=%s""",

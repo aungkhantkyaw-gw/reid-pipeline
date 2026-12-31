@@ -117,6 +117,18 @@ npm run dev
 
 Open [the local import page](http://127.0.0.1:3000). The HTTP API is on `127.0.0.1:8080` and exposes `GET /v1/capabilities`, `POST /v1/imports`, `GET /v1/imports` and `GET /v1/imports/{job_id}`. Submit multipart `file`, `source_key` and optional `recorded_start` with an explicit UTC offset. The browser accepts recording start in local time and sends the corresponding UTC instant. When changing ports, set `REID_API_PORT` in both terminals and `REID_WEB_PORT` in the backend terminal.
 
+### Optional raw detections
+
+`Settings.store_raw_detections` defaults to `False`, matching Semantic VA's `cv.store_raw_detections`. To enable it, set this variable in the backend PowerShell session before starting the usual launcher or `--dsn` command.
+
+```powershell
+$env:REID_STORE_RAW_DETECTIONS = 'true'
+```
+
+Each detection that passes the detector's class and score filters produces one `detections` row per sampled frame. The row includes the normalized xyxy box, score, class, detector identity, frame offset in seconds and nullable track key. `wall_ts` is processing time. `recorded_at` is the supplied recording start plus the frame offset, or null when the start is unknown.
+
+The worker batches new observations with each checkpoint so overlapping windows and retries do not duplicate rows. A raw insert error logs a warning and skips that batch while normal clip, track and ReID processing continues. Raw rows can use substantial disk space. Set the variable to `'false'` and restart the backend to disable collection. Keep the same setting when resuming an unfinished import. Changing it does not backfill or remove existing data.
+
 ## Configure and verify ReID (DLP-02)
 
 For imports, set `REID_MODEL_MANIFEST` to a direct-resize manifest paired with its local TorchScript files. The pinned [fixture manifest](tests/fixtures/dlp02/reid-manifest.json) names the Market1501 and VeRi artifacts from the source project. Copy that manifest alongside the two model files. The target uses its own PostgreSQL database and local media store. The pinned person artifact was exported for logical CUDA device 0. Keep REID_CUDA_DEVICE at 0 when using that artifact. On a multi-GPU workstation, set CUDA_VISIBLE_DEVICES before launching the service to make the desired GPU logical device 0.

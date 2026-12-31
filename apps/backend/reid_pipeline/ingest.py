@@ -1,6 +1,6 @@
 from contextlib import closing
 from concurrent.futures import Future, TimeoutError
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 from queue import Empty, Full, Queue
 from threading import Event, Thread
@@ -10,7 +10,7 @@ import psycopg
 
 from .checkpoint import Checkpoint, occurrence_time, resume_frames
 from .config import Settings
-from .database import ClaimLost, Database, Window
+from .database import ClaimLost, Database, RawDetection, Window
 from .detector import TorchDetector, sha256_file
 from .identity_work import IdentityIndexer
 from .scene import SceneWindow, load_scene
@@ -40,6 +40,7 @@ class Indexer:
     def identity(self):
         return {
             **({"scene_model": self.scene.key} if self.scene else {}),
+            **({"store_raw_detections": True} if self.settings.store_raw_detections else {}),
             "decoder": "frame-pts-v1",
             "zones": {source: [[z.name, [list(point) for point in z.polygon]] for z in zones]
                       for source, zones in self.zones.items()},
@@ -58,6 +59,8 @@ class Indexer:
             raise VideoError("The managed recording changed after it was submitted.")
         checkpoint = Checkpoint.restore(job["checkpoint"])
         dirty = {}
+        # Only new samples belong here. The checkpoint's overlapping frames are already durable.
+        raw = []
         last_committed_sample = checkpoint.sample_ordinal
         fps = self.settings.sample_fps
         zones = self.zones.get(job["source_key"], ())
@@ -71,12 +74,16 @@ class Indexer:
                 if checkpoint.wants_detection(frame.offset_sec, fps):
                     observations = self.detector.detect(frame.rgb)
                     tracked = checkpoint.tracker.update_frame(observations, frame, zones)
+                    if self.settings.store_raw_detections and tracked:
+                        wall_ts = datetime.now(timezone.utc)
+                        raw.extend(RawDetection(wall_ts, frame.offset_sec, d.track_id, d.cls, d.score, d.bbox)
+                                   for d in tracked)
                     dirty.update((d.track_id, d.track) for d in tracked if d.confirmed)
                     checkpoint.accept_sample(frame, tracked)
                 if scene:
                     scene.push(frame)
                 if checkpoint.push_frame(frame, self.settings.window_sec, self.settings.stride_sec):
-                    self.commit_window(connection, job, checkpoint, dirty, frame.offset_sec, stop, scene)
+                    self.commit_window(connection, job, checkpoint, dirty, raw, frame.offset_sec, stop, scene)
                     last_committed_sample = checkpoint.sample_ordinal
         self._check_stop(stop)
         if not checkpoint.sample_ordinal:
@@ -84,10 +91,10 @@ class Indexer:
         if checkpoint.sample_ordinal > last_committed_sample:
             # Preserve short recordings and confirmed tracks in the unfinished tail.
             end = max(checkpoint.offset, checkpoint.window_start + 1 / fps)
-            self.commit_window(connection, job, checkpoint, dirty, end, stop, scene=None)
+            self.commit_window(connection, job, checkpoint, dirty, raw, end, stop, scene=None)
         self.database.finish_index(connection, job)
 
-    def commit_window(self, connection, job, checkpoint, dirty, end, stop, scene=None):
+    def commit_window(self, connection, job, checkpoint, dirty, raw, end, stop, scene=None):
         self._check_stop(stop)
         observed = []
         for track in dirty.values():
@@ -102,9 +109,10 @@ class Indexer:
         checkpoint.sequence += 1
         vector = scene.vector() if scene else None
         window = Window(checkpoint.sequence, checkpoint.window_start, end, metadata,
-                        scene.encoder.key if vector else None, vector)
+                        scene.encoder.key if vector else None, vector, tuple(raw))
         self._check_stop(stop)
         self.database.save_window(connection, job, window, observed, checkpoint.serialize())
+        raw.clear()
         if any(t.best is not None for t in observed):
             self.database.evidence.flush_crops(connection, self.media)
         for track in dirty.values():

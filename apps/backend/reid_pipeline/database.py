@@ -1,7 +1,9 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from hashlib import sha256
 import json
+import logging
 from uuid import UUID
 
 import psycopg
@@ -10,13 +12,27 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from .capture_time import file_span
+from .checkpoint import occurrence_time
 from .migration import install_schema
 from .reid import CLASS_FAMILIES
 from .tracking import Track
 
 
+log = logging.getLogger(__name__)
+
+
 class ClaimLost(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class RawDetection:
+    wall_ts: datetime
+    frame_ts: float
+    track_key: int | None
+    label: str
+    score: float
+    bbox: tuple[float, float, float, float]
 
 
 @dataclass(frozen=True)
@@ -27,6 +43,7 @@ class Window:
     metadata: dict
     scene_model: str | None = None
     scene_vector: list[float] | None = None
+    raw_detections: tuple[RawDetection, ...] = ()
 
 
 class EvidenceStore:
@@ -279,6 +296,23 @@ class Database:
         if valid is None:
             raise ClaimLost("This worker no longer owns the import.")
 
+    @staticmethod
+    def _write_raw(connection, job, detections: tuple[RawDetection, ...]):
+        model_id = job["pipeline_identity"]["detector"].get("artifact", "unknown")
+        # Isolate optional telemetry errors in a savepoint, inside the checkpoint transaction.
+        try:
+            with connection.transaction(), connection.cursor() as cur:
+                cur.executemany(
+                    """INSERT INTO detections (run_id, stream_id, wall_ts, frame_ts, track_key,
+                                              class, score, bbox, model_id, recorded_at)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                    ((job["id"], job["source_key"], d.wall_ts, d.frame_ts, d.track_key,
+                      d.label, d.score, list(d.bbox), model_id, occurrence_time(job["recorded_start"], d.frame_ts))
+                     for d in detections),
+                )
+        except psycopg.Error as exc:
+            log.warning("Could not write raw detections for recording %s: %s", job["id"], exc)
+
     def save_window(self, connection, job, window: Window, tracks: list[Track], checkpoint: dict):
         with connection.transaction():
             self.require_claim(connection, job)
@@ -289,6 +323,8 @@ class Database:
             )
             if updated.rowcount != 1 or checkpoint["sequence"] != window.sequence:
                 raise ClaimLost("The checkpoint boundary is not contiguous.")
+            if window.raw_detections:
+                self._write_raw(connection, job, window.raw_detections)
             self.evidence.publish(connection, job, tracks)
             meta = window.metadata
             connection.execute(

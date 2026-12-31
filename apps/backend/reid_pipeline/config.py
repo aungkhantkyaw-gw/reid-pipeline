@@ -21,6 +21,7 @@ class Settings:
     scene_model: str = "auto"
     reference_ttl: int = 86400
     reference_max_bytes: int = 1_000_000_000
+    store_raw_detections: bool = False
 
     def __post_init__(self):
         dimensions = (self.sample_fps, self.window_sec, self.stride_sec)
@@ -42,10 +43,14 @@ class Settings:
         if not dsn.strip():
             raise ValueError("Provide a non-empty --dsn or set REID_DATABASE_URL.")
         media_root = Path(os.environ.get("REID_MEDIA_ROOT", "data"))
+        raw = os.environ.get("REID_STORE_RAW_DETECTIONS", "false").strip().lower()
+        if raw not in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
+            raise ValueError("Set REID_STORE_RAW_DETECTIONS to true or false.")
         manifest = os.environ.get("REID_DETECTOR_MANIFEST") or media_root / "detector-manifest.json"
         reid_manifest = os.environ.get("REID_MODEL_MANIFEST") or media_root / "dlp02-models" / "reid-manifest.json"
         return cls(
             dsn=dsn,
+            store_raw_detections=raw in {"true", "1", "yes", "on"},
             scene_model=os.environ.get("REID_SCENE_MODEL", "auto"),
             reference_ttl=int(os.environ.get("REID_REFERENCE_TTL", 86400)),
             reference_max_bytes=int(os.environ.get("REID_REFERENCE_MAX_BYTES", 1_000_000_000)),
